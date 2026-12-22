@@ -54,7 +54,7 @@
 //! status, participants and time-zone framing follow the rules held on
 //! `Event` and `Series::in_frame` in the fixture; this module reads an
 //! event's zone in the query's frame. See
-//! `docs/protocols/jmap.md` for the date bounds and how
+//! `docs/protocols/jmap-calendar.md` for the date bounds and how
 //! updates treat already-staged records beyond the limits.
 
 mod jscalendar;
@@ -527,29 +527,11 @@ pub(crate) fn calendar_event_set(
     created: &mut CreatedIds,
 ) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?.to_string();
-    if let Some(if_in_state) = args.get("ifInState").and_then(Value::as_str)
-        && if_in_state != fixture.state_for(&account_id)
-    {
-        return Err(json!({
-            "type": "stateMismatch",
-            "description": format!(
-                "ifInState {if_in_state:?} does not match current state {:?}",
-                fixture.state_for(&account_id),
-            ),
-        }));
-    }
-
-    let creates = args
-        .get("create")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let updates = args
-        .get("update")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let destroys = crate::jmap::destroy_ids(args)?;
+    let crate::jmap::SetArguments {
+        creates,
+        updates,
+        destroys,
+    } = crate::jmap::set_arguments(args, fixture.state_for(&account_id))?;
 
     let mut created_out = Map::new();
     let mut not_created = Map::new();
@@ -562,7 +544,7 @@ pub(crate) fn calendar_event_set(
     fixture.mutate(|fix| {
         let mut diff = MutationDiff::default();
 
-        for (client_id, body) in &creates {
+        for (client_id, body) in creates {
             match build_event_from_create(fix, SetScope::new(&account_id, created), body) {
                 Ok((server_id, event)) => {
                     let mut result = projected_maps(&event, body);
@@ -590,7 +572,7 @@ pub(crate) fn calendar_event_set(
                     .map(|idx| (id, idx))
             })
         };
-        for (raw_id, patch) in &updates {
+        for (raw_id, patch) in updates {
             let Some((id, idx)) = locate(fix, raw_id) else {
                 not_updated.insert(raw_id.clone(), set_error("notFound", "no such event"));
                 continue;

@@ -46,7 +46,7 @@
 //! logs the submission iff its code is 2xx. SMTP alone honours
 //! `Override::Drop` (no reply, connection closed; at `DATA_END`
 //! `record` decides whether the submission counts as received). See
-//! `docs/protocols/smtp.md` § "Fault injection".
+//! `docs/protocols/smtp.md` § "Fault injection (Lua hooks)".
 //!
 //! # Filing into Sent
 //!
@@ -98,12 +98,8 @@ pub struct Submission {
     pub rcpt_params: Vec<BTreeMap<String, String>>,
     /// SASL mechanism used by AUTH, if any.
     pub auth_mechanism: Option<String>,
-    /// Account this submission belongs to. Stage 4 of the multi-
-    /// account refactor wires AUTH-time account binding: PLAIN /
-    /// LOGIN's user, or XOAUTH2 / OAUTHBEARER's bearer-token's
-    /// account, picks the declared account when one matches. An
-    /// unrecognised credential (or no AUTH at all) leaves the
-    /// submission on the fixture's primary account.
+    /// Account selected by AUTH since connect or STARTTLS. Defaults
+    /// to the fixture primary. Unmatched credentials leave it unchanged.
     pub account_id: String,
     /// Full RFC 822 message bytes with dot-stuffing reversed (a body
     /// line starting `..` is collapsed to a single leading `.`).
@@ -510,7 +506,7 @@ where
         config,
         request_log,
         latency,
-        account_id: primary_account_id,
+        primary_account_id,
         connection_id: crate::connection_id::next(),
         dropped: false,
     };
@@ -534,14 +530,14 @@ where
     }
 }
 
-/// Per-connection state. Only one submission per connection, so the
-/// envelope-collection fields are owned directly here rather than
-/// on a heap object.
+/// Session state discarded together on STARTTLS. The envelope alone
+/// resets between transactions.
 #[derive(Debug, Default)]
 struct SmtpState {
     ehlo: Option<String>,
     post_auth_ehlo: bool,
     auth: Option<String>,
+    bound_account_id: Option<String>,
     /// `None` until a `MAIL FROM:` is accepted; `Some("")` is an
     /// accepted null reverse path.
     from: Option<String>,
@@ -567,11 +563,7 @@ struct Conn {
     config: crate::fixture::SmtpConfig,
     request_log: crate::request_log::RequestLog,
     latency: crate::latency::LatencyKnob,
-    /// Account this connection's pending submission belongs to.
-    /// Initialised to the fixture's primary at connect; `AUTH`
-    /// rebinds when a SASL response names (PLAIN / LOGIN) or
-    /// authorizes (XOAUTH2 / OAUTHBEARER) a declared account.
-    account_id: String,
+    primary_account_id: String,
     /// Per-accepted-TCP-connection id, allocated once per
     /// `serve_connection`. Stamped onto every `request_log` entry
     /// so harness scripts can group `EHLO` / `MAIL FROM` /
@@ -900,12 +892,12 @@ impl Conn {
                     if let Some(token) = crate::imap::sasl_extract_bearer(&decoded)
                         && let Some(id) = self.account_id_for_bearer(&token)
                     {
-                        self.account_id = id;
+                        self.state.bound_account_id = Some(id);
                     } else if let Some(user) =
                         crate::imap::sasl_extract_username(mech.as_str(), &decoded)
                         && let Some(id) = self.account_id_for_username(&user)
                     {
-                        self.account_id = id;
+                        self.state.bound_account_id = Some(id);
                     }
                 }
                 self.state.auth = Some(mech.clone());
@@ -1025,7 +1017,12 @@ impl Conn {
             from_params: std::mem::take(&mut self.state.from_params),
             rcpt_params: std::mem::take(&mut self.state.rcpt_params),
             auth_mechanism: self.state.auth.clone(),
-            account_id: self.account_id.clone(),
+            account_id: self
+                .state
+                .bound_account_id
+                .as_ref()
+                .unwrap_or(&self.primary_account_id)
+                .clone(),
             data,
             received_at: Timestamp::now(),
             sent_email_id: None,

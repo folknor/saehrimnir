@@ -696,6 +696,7 @@ async fn smtp_dispatch_records_request_log_entries() {
 // Upgrade a real TCP connection, verify the published cert and capture DATA.
 mod starttls {
     use super::*;
+    use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio::net::TcpStream;
 
     #[tokio::test]
@@ -712,7 +713,7 @@ mod starttls {
                 listener,
                 log_clone,
                 None,
-                default_fixture(),
+                multi_account_fixture(),
                 saehrimnir::oauth::TokenStore::default(),
                 Some(acceptor),
                 saehrimnir::request_log::RequestLog::default(),
@@ -723,41 +724,50 @@ mod starttls {
         });
 
         let stream = TcpStream::connect(addr).await.unwrap();
-        let mut buf = [0u8; 1024];
-        let mut stream = stream;
-        // Read greeting.
-        let mut greeting = String::new();
-        let mut br = tokio::io::BufReader::new(&mut stream);
-        tokio::io::AsyncBufReadExt::read_line(&mut br, &mut greeting)
-            .await
-            .unwrap();
-        assert!(greeting.starts_with("220 "));
+        let mut stream = BufReader::new(stream);
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("220 "));
 
-        // EHLO and consume capability list.
         stream.write_all(b"EHLO me\r\n").await.unwrap();
         let mut saw_starttls = false;
         loop {
-            let n = stream.read(&mut buf).await.unwrap();
-            let s = std::str::from_utf8(&buf[..n]).unwrap();
-            if s.contains("STARTTLS") {
-                saw_starttls = true;
-            }
-            if s.contains("250 ") {
+            line.clear();
+            stream.read_line(&mut line).await.unwrap();
+            saw_starttls |= line.contains("STARTTLS");
+            if line.starts_with("250 ") {
                 break;
             }
+            assert!(line.starts_with("250-"), "{line}");
         }
         assert!(saw_starttls, "STARTTLS missing from EHLO reply");
 
+        // Bind the secondary account before upgrading.
+        let encoded = base64_encode(b"\0secondary@example.com\0password");
+        let auth = format!("AUTH PLAIN {encoded}\r\n");
+        stream.write_all(auth.as_bytes()).await.unwrap();
+        line.clear();
+        stream.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("235 "), "{line}");
+
         stream.write_all(b"STARTTLS\r\n").await.unwrap();
-        let n = stream.read(&mut buf).await.unwrap();
-        assert!(std::str::from_utf8(&buf[..n]).unwrap().starts_with("220 "));
+        line.clear();
+        stream.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("220 "), "{line}");
+        let stream = stream.into_inner();
 
         // Upgrade.
         let mut tls = tls_client::connect(&identity.cert_pem, "localhost", stream).await;
 
-        // EHLO again, AUTH, MAIL, RCPT, DATA over TLS.
+        // Submit without AUTH, then with an unmatched username.
         let script = b"\
             EHLO me\r\n\
+            MAIL FROM:<a@b>\r\n\
+            RCPT TO:<c@d>\r\n\
+            DATA\r\n\
+            Subject: unauthenticated\r\n\
+            \r\n\
+            .\r\n\
             AUTH PLAIN AGFsaWNlAGh1bnRlcg==\r\n\
             MAIL FROM:<a@b>\r\n\
             RCPT TO:<c@d>\r\n\
@@ -775,7 +785,11 @@ mod starttls {
         assert!(sink.ends_with(b"221 saehrimnir bye\r\n"));
 
         let snap = log.snapshot();
-        assert_eq!(snap.len(), 1);
+        assert_eq!(snap.len(), 2);
+        assert_eq!(snap[0].auth_mechanism, None);
+        assert_eq!(snap[0].account_id, "account-primary");
+        assert_eq!(snap[1].auth_mechanism.as_deref(), Some("PLAIN"));
+        assert_eq!(snap[1].account_id, "account-primary");
         assert_eq!(snap[0].from, "a@b");
         assert_eq!(snap[0].recipients, vec!["c@d".to_string()]);
 
@@ -784,7 +798,7 @@ mod starttls {
     }
 }
 
-// ── Multi-account AUTH binding (Stage 4) ────────────────────────────
+// ── Multi-account AUTH binding ────────────────────────────
 
 async fn run_with_multi_account(
     script: &[u8],

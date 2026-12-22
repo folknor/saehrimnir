@@ -1,11 +1,8 @@
 name = "multi-account-small"
 
-# Two declared accounts, each with its own mailbox + email. Stage 2
-# of the multi-account refactor lets JMAP advertise both accounts
-# in the session resource and lets method handlers scope by
-# `accountId`. Non-JMAP protocols (Graph `/me/...`, IMAP, SMTP,
-# Gmail, gcal, People) still scope to the primary account; Stage 3
-# adds per-account routing for them.
+# Two accounts with distinct mail, calendars, contacts and identities.
+# tests/api.rs selects each by JMAP accountId, tests/smtp.rs by AUTH
+# and tests/graph.rs by user path or bearer.
 
 [[account]]
 id = "account-primary"
@@ -38,8 +35,7 @@ to = ["primary@example.com"]
 subject = "Hello primary"
 body_text = "Primary account inbox email."
 
-# Secondary's resources. JMAP and Graph route to these via
-# `accountId` / `/v1.0/users/{id}/...`; other listeners ignore them.
+# Secondary's resources.
 
 [[mailbox]]
 id = "mbx-secondary-inbox"
@@ -57,8 +53,8 @@ to = ["secondary@example.com"]
 subject = "Hello secondary"
 body_text = "Secondary account inbox email."
 
-# Calendar resources, one per account. Used by the Stage 3 Graph
-# calendar tests that hit `/v1.0/users/{account-secondary}/calendars`.
+# Calendar resources, one per account. The Graph tests query
+# `/v1.0/users/account-secondary/calendars` for the second account.
 
 [[calendar]]
 id = "cal-primary"

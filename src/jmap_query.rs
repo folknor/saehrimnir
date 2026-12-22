@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 
 use crate::collation::{Collation as RegisteredCollation, NAMED_COLLATIONS};
 
-const MAX_JMAP_INT: i64 = (1 << 53) - 1;
+pub(crate) const MAX_JMAP_INT: i64 = (1 << 53) - 1;
 const QUERY_LIMIT_CAP: u64 = 256;
 const QUERY_LIMIT_DEFAULT: u64 = 50;
 

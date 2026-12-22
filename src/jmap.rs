@@ -19,8 +19,8 @@
 //! under the same call id. Every `sessionState` is
 //! `routes::session_state`, never a data state token. Methods that are
 //! not dispatched (`Email/copy`, VacationResponse, Quota, SieveScript,
-//! `Principal/set`, ...) answer `unknownMethod`; the consumer flow that
-//! reaches each is tabled in `docs/protocols/jmap.md`.
+//! `Principal/set`, ...) answer `unknownMethod`. See "Supported methods
+//! and limits" in `docs/protocols/jmap.md` for the method table.
 //!
 //! The one request-wide creation-id map and the per-account id scope are
 //! `jmap_scope`; the per-method limits are `jmap_limits`.
@@ -70,7 +70,8 @@
 //!   kept as `Email::extra_headers`). A server-created message joins the
 //!   thread its `inReplyTo` / `references` name when the subjects match
 //!   (`Fixture::reply_thread`); authored mail keeps its `thread_id`.
-//!   `Mailbox/set` accepts `shareWith` (RFC 9670) without storing it.
+//!   `Mailbox/set` refuses sharing writes. The IMAP ACLs do not
+//!   provide a JMAP `shareWith` representation.
 //!   `Email/import` projects bytes stashed by `Blob/upload`
 //!   (`Fixture::uploaded_blobs`) into an `Email` that keeps the raw
 //!   octets, which is the raw-send path before `EmailSubmission/set`.
@@ -1867,28 +1868,11 @@ fn email_set(
     created: &mut CreatedIds,
 ) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?.to_string();
-    if let Some(if_in_state) = args.get("ifInState").and_then(Value::as_str)
-        && if_in_state != fixture.state_for(&account_id)
-    {
-        return Err(json!({
-            "type": "stateMismatch",
-            "description": format!(
-                "ifInState {if_in_state:?} does not match current state {:?}",
-                fixture.state_for(&account_id),
-            ),
-        }));
-    }
-    let creates = args
-        .get("create")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let updates = args
-        .get("update")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let destroys = destroy_ids(args)?;
+    let SetArguments {
+        creates,
+        updates,
+        destroys,
+    } = set_arguments(args, fixture.state_for(&account_id))?;
 
     let mut created_out = Map::new();
     let mut not_created = Map::new();
@@ -1910,7 +1894,7 @@ fn email_set(
         // (zero-length subject, empty body, no attachments) so
         // tests that round-trip a brand-new email can rely on a
         // stable shape.
-        for (client_id, body) in &creates {
+        for (client_id, body) in creates {
             match build_email_from_create(fix, SetScope::new(&account_id, created), body) {
                 Ok((server_id, email)) => {
                     created_out.insert(client_id.clone(), created_email_entry(&email));
@@ -1943,7 +1927,7 @@ fn email_set(
             .filter(|(_, e)| e.account_id == account_id && e.jmap_visible())
             .map(|(i, e)| (e.id.clone(), i))
             .collect();
-        for (raw_id, patch) in &updates {
+        for (raw_id, patch) in updates {
             let Some((id, idx)) = scope
                 .record_id(raw_id)
                 .and_then(|id| id_to_idx.get(&id).map(|&idx| (id, idx)))
@@ -2219,9 +2203,52 @@ fn build_email_from_create(
     Ok((server_id, with_reply_thread(fix, email)))
 }
 
-/// Parse the nullable destroy list before any writes in a set call.
-pub(crate) fn destroy_ids(args: &Value) -> Result<Vec<String>, Value> {
-    parse_destroy_ids(args, "destroy")
+/// Validate the whole call before applying any individual operations.
+/// Keep the item values untouched for per-item SetError reporting.
+pub(crate) struct SetArguments<'a> {
+    pub creates: &'a Map<String, Value>,
+    pub updates: &'a Map<String, Value>,
+    pub destroys: Vec<String>,
+}
+
+pub(crate) fn set_arguments<'a>(args: &'a Value, state: &str) -> Result<SetArguments<'a>, Value> {
+    let operations = SetArguments {
+        creates: object_argument(args, "create")?,
+        updates: object_argument(args, "update")?,
+        destroys: parse_destroy_ids(args, "destroy")?,
+    };
+    check_if_in_state(args, state)?;
+    Ok(operations)
+}
+
+pub(crate) fn object_argument<'a>(
+    args: &'a Value,
+    key: &str,
+) -> Result<&'a Map<String, Value>, Value> {
+    static EMPTY: std::sync::LazyLock<Map<String, Value>> = std::sync::LazyLock::new(Map::new);
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(&EMPTY),
+        Some(Value::Object(map)) => Ok(map),
+        Some(_) => Err(json!({
+            "type": "invalidArguments",
+            "description": format!("{key} must be an object or null"),
+        })),
+    }
+}
+
+fn check_if_in_state(args: &Value, state: &str) -> Result<(), Value> {
+    match args.get("ifInState") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::String(expected)) if expected == state => Ok(()),
+        Some(Value::String(expected)) => Err(json!({
+            "type": "stateMismatch",
+            "description": format!("ifInState {expected:?} does not match current state {state:?}"),
+        })),
+        Some(_) => Err(json!({
+            "type": "invalidArguments",
+            "description": "ifInState must be a string or null",
+        })),
+    }
 }
 
 pub(crate) fn parse_destroy_ids(args: &Value, argument: &str) -> Result<Vec<String>, Value> {
@@ -2364,10 +2391,13 @@ fn create_mailbox_ids(
 }
 
 fn create_keywords(body: &Map<String, Value>) -> Result<Vec<String>, Value> {
-    let keywords = body
-        .get("keywords")
-        .and_then(Value::as_object)
-        .map_or_else(|| Ok(Vec::new()), |m| strict_bool_set(m, "keywords"))?;
+    let Some(value) = body.get("keywords") else {
+        return Ok(Vec::new());
+    };
+    let map = value
+        .as_object()
+        .ok_or_else(|| invalid_property("keywords", "keywords must be an object"))?;
+    let keywords = strict_bool_set(map, "keywords")?;
     if keywords.iter().any(|k| is_imap_deleted_keyword(k)) {
         return Err(deleted_keyword_refusal());
     }
@@ -3243,16 +3273,10 @@ fn email_import(
     created: &mut CreatedIds,
 ) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?.to_string();
-    if let Some(expected) = args.get("ifInState").and_then(Value::as_str)
-        && expected != fixture.state_for(&account_id)
-    {
-        return Err(json!({"type": "stateMismatch"}));
-    }
-    let emails = args
-        .get("emails")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
+    let emails = args.get("emails").and_then(Value::as_object).ok_or_else(
+        || json!({"type": "invalidArguments", "description": "emails must be an object"}),
+    )?;
+    check_if_in_state(args, fixture.state_for(&account_id))?;
 
     let mut created_out = Map::new();
     let mut not_created = Map::new();
@@ -3260,7 +3284,7 @@ fn email_import(
     let old_state = fixture.state_for(&account_id).to_string();
     fixture.mutate(|fix| {
         let mut diff = crate::fixture::MutationDiff::default();
-        for (client_id, body) in &emails {
+        for (client_id, body) in emails {
             match build_email_from_import(fix, SetScope::new(&account_id, created), body) {
                 Ok((server_id, email)) => {
                     created_out.insert(client_id.clone(), created_email_entry(&email));
@@ -3317,6 +3341,18 @@ fn build_email_from_import(
     let body = body
         .as_object()
         .ok_or_else(|| set_error("invalidProperties", "import entry must be an object"))?;
+    let unsupported: Vec<_> = body
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !matches!(*key, "blobId" | "mailboxIds" | "keywords" | "receivedAt"))
+        .collect();
+    if !unsupported.is_empty() {
+        return Err(set_error_with_properties(
+            "invalidProperties",
+            "unsupported Email/import properties",
+            &unsupported,
+        ));
+    }
     let blob_id = body
         .get("blobId")
         .and_then(Value::as_str)
@@ -3365,28 +3401,11 @@ fn mailbox_set(
     created: &mut CreatedIds,
 ) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?.to_string();
-    if let Some(if_in_state) = args.get("ifInState").and_then(Value::as_str)
-        && if_in_state != fixture.state_for(&account_id)
-    {
-        return Err(json!({
-            "type": "stateMismatch",
-            "description": format!(
-                "ifInState {if_in_state:?} does not match current state {:?}",
-                fixture.state_for(&account_id),
-            ),
-        }));
-    }
-    let creates = args
-        .get("create")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let updates = args
-        .get("update")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let destroys = destroy_ids(args)?;
+    let SetArguments {
+        creates,
+        updates,
+        destroys,
+    } = set_arguments(args, fixture.state_for(&account_id))?;
 
     let saved_mailboxes = fixture.mailboxes.clone();
     let saved_seq = fixture.synthetic_mailbox_seq;
@@ -3394,8 +3413,8 @@ fn mailbox_set(
     let first = apply_mailbox_set(
         fixture,
         &account_id,
-        &creates,
-        &updates,
+        creates,
+        updates,
         &destroys,
         created,
         false,
@@ -3416,8 +3435,8 @@ fn mailbox_set(
         apply_mailbox_set(
             fixture,
             &account_id,
-            &creates,
-            &updates,
+            creates,
+            updates,
             &destroys,
             created,
             true,
@@ -3706,6 +3725,31 @@ fn mailbox_cycle_error() -> Value {
     )
 }
 
+const MAILBOX_WRITABLE: &[&str] = &["name", "parentId", "sortOrder", "isSubscribed", "role"];
+
+fn mailbox_sort_order(value: &Value) -> Result<i64, Value> {
+    value
+        .as_i64()
+        .filter(|n| (0..=crate::jmap_query::MAX_JMAP_INT).contains(n))
+        .ok_or_else(|| invalid_property("sortOrder", "sortOrder must be a JMAP UnsignedInt"))
+}
+
+fn mailbox_subscription(value: &Value) -> Result<bool, Value> {
+    value
+        .as_bool()
+        .ok_or_else(|| invalid_property("isSubscribed", "isSubscribed must be a boolean"))
+}
+
+fn mailbox_role(value: &Value) -> Result<Option<crate::fixture::Role>, Value> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(role) => crate::fixture::Role::parse(role)
+            .map(Some)
+            .map_err(|e| invalid_property("role", &e)),
+        _ => Err(invalid_property("role", "role must be a string or null")),
+    }
+}
+
 fn build_mailbox_from_create(
     fix: &mut Fixture,
     scope: SetScope<'_>,
@@ -3715,10 +3759,22 @@ fn build_mailbox_from_create(
     let body = body
         .as_object()
         .ok_or_else(|| set_error("invalidProperties", "create body must be an object"))?;
+    let unsupported: Vec<_> = body
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !MAILBOX_WRITABLE.contains(key))
+        .collect();
+    if !unsupported.is_empty() {
+        return Err(set_error_with_properties(
+            "invalidProperties",
+            "unsupported or server-set Mailbox properties",
+            &unsupported,
+        ));
+    }
     let name = body
         .get("name")
         .and_then(Value::as_str)
-        .ok_or_else(|| invalid_property("name", "missing name"))?
+        .ok_or_else(|| invalid_property("name", "name must be a string"))?
         .to_string();
     // A child mailbox lives in its parent's account, so the parent must
     // be a mailbox of the request's account (a `#creationId` resolves to
@@ -3733,17 +3789,11 @@ fn build_mailbox_from_create(
             ));
         }
     };
-    let sort_order = body.get("sortOrder").and_then(Value::as_i64);
+    let sort_order = body.get("sortOrder").map(mailbox_sort_order).transpose()?;
     let is_subscribed = body
         .get("isSubscribed")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let role = body
-        .get("role")
-        .and_then(|v| if v.is_null() { None } else { v.as_str() })
-        .map(crate::fixture::Role::parse)
-        .transpose()
-        .map_err(|e: String| invalid_property("role", &e))?;
+        .map_or(Ok(true), mailbox_subscription)?;
+    let role = body.get("role").map_or(Ok(None), mailbox_role)?;
     let id = fix.mint_mailbox_id();
     Ok(Mailbox {
         id,
@@ -3777,26 +3827,17 @@ pub(crate) fn apply_mailbox_patch(
     let mut unknown: Vec<&str> = Vec::new();
     for e in &entries {
         let head = e.path[0].as_str();
-        if e.path.len() > 1 {
-            // `shareWith` is `Id[MailboxRights]|null` (added to Mailbox
-            // by RFC 9670, JMAP Sharing): `shareWith/<id>` and
-            // `shareWith/<id>/<right>` are real pointers. Every other
-            // modelled property is a scalar, so a deeper pointer into it
-            // has no container to land in.
-            if head == "shareWith" && e.path.len() <= 3 {
-                continue;
-            }
+        // Sharing paths have a valid container shape, but the mock
+        // has no share list. Refuse the requested property by path.
+        let sharing_path = head == "shareWith" && e.path.len() <= 3;
+        if e.path.len() > 1 && !sharing_path {
             return Err(invalid_patch(&format!(
                 "patch path {:?} does not address an existing container",
                 e.raw
             )));
         }
-        let known = matches!(
-            head,
-            "name" | "parentId" | "sortOrder" | "isSubscribed" | "role" | "shareWith"
-        );
-        if !known {
-            unknown.push(head);
+        if !MAILBOX_WRITABLE.contains(&head) {
+            unknown.push(e.raw);
         }
     }
     if !unknown.is_empty() {
@@ -3804,7 +3845,7 @@ pub(crate) fn apply_mailbox_patch(
         let description = if server_set {
             format!("Mailbox properties {unknown:?} are server-set and cannot be patched")
         } else {
-            format!("unknown or immutable Mailbox properties {unknown:?}")
+            format!("unsupported or immutable Mailbox properties {unknown:?}")
         };
         return Err(set_error_with_properties(
             "invalidProperties",
@@ -3814,11 +3855,6 @@ pub(crate) fn apply_mailbox_patch(
     }
     for e in &entries {
         let (path, value) = (e.path[0].as_str(), e.value);
-        if e.path.len() > 1 {
-            // A `shareWith/...` sub-pointer: accepted, not stored (see
-            // the `shareWith` arm below).
-            continue;
-        }
         match path {
             "name" => {
                 let s = value
@@ -3842,52 +3878,10 @@ pub(crate) fn apply_mailbox_patch(
                     ));
                 }
             }
-            "sortOrder" => {
-                if value.is_null() {
-                    mailbox.sort_order = None;
-                } else if let Some(n) = value.as_i64() {
-                    mailbox.sort_order = Some(n);
-                } else {
-                    return Err(invalid_property(
-                        "sortOrder",
-                        "sortOrder must be an integer or null",
-                    ));
-                }
-            }
-            "isSubscribed" => {
-                let b = value.as_bool().ok_or_else(|| {
-                    invalid_property("isSubscribed", "isSubscribed must be a boolean")
-                })?;
-                mailbox.is_subscribed = b;
-            }
-            "role" => {
-                if value.is_null() {
-                    mailbox.role = None;
-                } else if let Some(s) = value.as_str() {
-                    mailbox.role = Some(
-                        crate::fixture::Role::parse(s)
-                            .map_err(|e: String| invalid_property("role", &e))?,
-                    );
-                } else {
-                    return Err(invalid_property("role", "role must be a string or null"));
-                }
-            }
-            "shareWith" => {
-                // RFC 9670 (JMAP Sharing) adds `shareWith`
-                // (`Id[MailboxRights]|null`) to the Mailbox object as a
-                // client-mutable property, so a patch naming
-                // it is valid and must not be refused. The client's
-                // `MailboxPatch` can emit it whole or as
-                // `shareWith/<id>[/<right>]` paths. The mock models no
-                // per-mailbox share list, so it is accepted and not
-                // stored; only the value type is checked.
-                if !(value.is_null() || value.is_object()) {
-                    return Err(invalid_property(
-                        "shareWith",
-                        "shareWith must be an object or null",
-                    ));
-                }
-            }
+            "sortOrder" if value.is_null() => mailbox.sort_order = None,
+            "sortOrder" => mailbox.sort_order = Some(mailbox_sort_order(value)?),
+            "isSubscribed" => mailbox.is_subscribed = mailbox_subscription(value)?,
+            "role" => mailbox.role = mailbox_role(value)?,
             // RFC 8620 §5.3 `invalidProperties`: a patch that names a
             // property the type does not have (or one that is
             // immutable) produces an invalid record. The pre-pass above
@@ -3907,7 +3901,7 @@ pub(crate) fn apply_mailbox_patch(
 // ── /set helpers ────────────────────────────────────────────────────
 
 /// The one RFC 8620 §5.3 `SetError` builder, shared by every JMAP `/set`
-/// surface (`jmap.rs`, `jmap_calendar.rs`, `jmap_contacts.rs`).
+/// surface (`jmap.rs`, `jmap_calendar/mod.rs`, `jmap_contacts.rs`).
 ///
 /// `properties` is the RFC's optional "properties" array: for an
 /// `invalidProperties` error the server SHOULD name the offending

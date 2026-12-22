@@ -42,8 +42,8 @@
 //! together, and writes to those lists and `emails` carry a matching
 //! stored entry's hidden department or email display name. Every read
 //! scopes by `accountId`.
-//! `AddressBook/set` and `ContactCard/copy` are `unknownMethod`. See the
-//! contacts section of `docs/protocols/jmap.md`.
+//! `AddressBook/set` and `ContactCard/copy` are `unknownMethod`. See
+//! `docs/protocols/jmap-contacts.md`.
 
 use jiff::Timestamp;
 use serde_json::{Map, Value, json};
@@ -572,29 +572,11 @@ pub(crate) fn contact_card_set(
     created: &mut CreatedIds,
 ) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?.to_string();
-    if let Some(if_in_state) = args.get("ifInState").and_then(Value::as_str)
-        && if_in_state != fixture.state_for(&account_id)
-    {
-        return Err(json!({
-            "type": "stateMismatch",
-            "description": format!(
-                "ifInState {if_in_state:?} does not match current state {:?}",
-                fixture.state_for(&account_id),
-            ),
-        }));
-    }
-
-    let creates = args
-        .get("create")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let updates = args
-        .get("update")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    let destroys = crate::jmap::destroy_ids(args)?;
+    let crate::jmap::SetArguments {
+        creates,
+        updates,
+        destroys,
+    } = crate::jmap::set_arguments(args, fixture.state_for(&account_id))?;
 
     let mut created_out = Map::new();
     let mut not_created = Map::new();
@@ -607,7 +589,7 @@ pub(crate) fn contact_card_set(
     fixture.mutate(|fix| {
         let mut diff = MutationDiff::default();
 
-        for (client_id, body) in &creates {
+        for (client_id, body) in creates {
             match build_contact_from_create(fix, SetScope::new(&account_id, created), body) {
                 Ok((server_id, contact)) => {
                     fix.contacts.push(contact);
@@ -636,7 +618,7 @@ pub(crate) fn contact_card_set(
                     .map(|idx| (id, idx))
             })
         };
-        for (raw_id, patch) in &updates {
+        for (raw_id, patch) in updates {
             let Some((id, idx)) = locate(fix, raw_id) else {
                 not_updated.insert(raw_id.clone(), set_error("notFound", "no such contact"));
                 continue;

@@ -3986,15 +3986,7 @@ async fn email_set_if_in_state_mismatch_rejects_envelope() {
     assert_eq!(body["updated"], json!([]));
 }
 
-// ── Multi-account fixture (Stage 2) ─────────────────────────────────
-//
-// Stage 2 lands per-resource `account_id` plus JMAP multi-account
-// scoping: the session resource now lists every declared account,
-// and JMAP method handlers honour the `accountId` argument by
-// reading only that account's resources. Non-JMAP protocols (Graph
-// `/me/...`, IMAP, SMTP, Gmail, gcal, People) still scope to the
-// primary - Stage 3 grows per-account routing for them.
-
+// The session lists both accounts. Each JMAP call selects one by accountId.
 fn multi_account_router() -> saehrimnir::web::Router {
     let fix = fixture::load(std::path::Path::new("fixtures/multi-account-small.toml")).unwrap();
     routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)))
@@ -4014,7 +4006,7 @@ async fn multi_account_jmap_session_lists_every_declared_account() {
     assert_eq!(resp.status(), StatusCode::OK);
     let v = body_json(resp).await;
     let accounts = v.get("accounts").unwrap().as_object().unwrap();
-    // Stage 2 contract: every declared account is advertised. The
+    // Every declared account is advertised. The
     // primary appears in `primaryAccounts`; per-account capabilities
     // are derived from that account's own resources.
     assert_eq!(accounts.len(), 2);
@@ -4638,15 +4630,11 @@ async fn mailbox_set_create_move_round_trips_through_mailbox_get() {
         .unwrap();
     assert_eq!(child["parentId"], Value::Null);
 
-    // Move the child under the parent. A client
-    // sends the lone `parentId` (unset fields are omitted); the `role: null` /
-    // `shareWith: null` riders
-    // are valid RFC 8621 / RFC 9670 property clears an older builder
-    // sent, kept here so the mock keeps accepting them.
+    // Move the child under the parent and clear its role.
     let mut move_update = serde_json::Map::new();
     move_update.insert(
         child_id.clone(),
-        json!({ "parentId": parent_id.clone(), "role": Value::Null, "shareWith": Value::Null }),
+        json!({ "parentId": parent_id.clone(), "role": Value::Null }),
     );
     let v = jmap_call_on(
         &app,
@@ -5355,24 +5343,97 @@ async fn mailbox_update(app: &saehrimnir::web::Router, patch: Value) -> Value {
     v["methodResponses"][0][1].clone()
 }
 
-/// `shareWith` (RFC 9670) is a real Mailbox property a client
-/// can emit whole or as `shareWith/<id>[/<right>]`
-/// paths; it is accepted. Genuinely unknown keys are refused, named.
 #[tokio::test]
-async fn mailbox_set_accepts_share_with_and_rejects_unknown_properties() {
+async fn mailbox_create_refuses_unsupported_and_mistyped_fields_per_item() {
     let app = router();
-    for patch in [
-        json!({ "shareWith": null }),
-        json!({ "shareWith": { "u1": { "mayReadItems": true } } }),
-        json!({ "shareWith/u1": { "mayReadItems": true } }),
-        json!({ "shareWith/u1/mayReadItems": false, "name": "Archive" }),
-    ] {
-        let body = mailbox_update(&app, patch.clone()).await;
-        assert_eq!(
-            body["updated"],
-            json!({ "mbx-archive": null }),
-            "patch {patch:?} -> {body:?}"
+    let mut creates = serde_json::Map::new();
+    let invalid = [
+        ("role", json!(false)),
+        ("isSubscribed", json!("false")),
+        ("isSubscribed", Value::Null),
+        ("sortOrder", json!("5")),
+        ("sortOrder", json!(1.5)),
+        ("sortOrder", json!(-1)),
+        ("sortOrder", json!(1_u64 << 53)),
+        ("sortOrder", Value::Null),
+        ("shareWith", json!({"u1": {"mayReadItems": true}})),
+        ("shareWith", Value::Null),
+        ("totalEmails", json!(0)),
+        ("unknown", json!(true)),
+    ];
+    for (i, (key, value)) in invalid.iter().enumerate() {
+        creates.insert(
+            i.to_string(),
+            json!({"name": format!("Bad {i}"), (*key): value}),
         );
+    }
+    creates.insert(
+        "good".into(),
+        json!({
+            "name": "Filed", "role": "sent", "parentId": null, "sortOrder": 5, "isSubscribed": false
+        }),
+    );
+    let v = jmap_call_on(
+        &app,
+        "Mailbox/set",
+        json!({"accountId": "account-1", "create": creates}),
+        "m",
+    )
+    .await;
+    let body = &v["methodResponses"][0][1];
+    for (i, (key, _)) in invalid.iter().enumerate() {
+        let err = &body["notCreated"][i.to_string()];
+        assert_eq!(err["type"], "invalidProperties", "{body}");
+        assert_eq!(err["properties"], json!([key]));
+    }
+    assert_eq!(body["created"]["good"]["id"], "mock-mailbox-3");
+    let v = jmap_call_on(&app, "Mailbox/get", json!({"accountId": "account-1"}), "g").await;
+    let list = v["methodResponses"][0][1]["list"].as_array().unwrap();
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[2]["role"], "sent");
+    assert_eq!(list[2]["sortOrder"], 5);
+    assert_eq!(list[2]["isSubscribed"], false);
+}
+
+#[tokio::test]
+async fn mailbox_sort_order_accepts_unsigned_jmap_integers_and_resets_on_update() {
+    let app = router();
+    let max = (1_u64 << 53) - 1;
+    for n in [json!(-1), json!(max + 1)] {
+        let body = mailbox_update(&app, json!({"sortOrder": n})).await;
+        let err = &body["notUpdated"]["mbx-archive"];
+        assert_eq!(err["type"], "invalidProperties");
+        assert_eq!(err["properties"], json!(["sortOrder"]));
+        assert_eq!(body["oldState"], body["newState"]);
+    }
+    for (value, expected) in [(json!(max), max), (Value::Null, 0)] {
+        let body = mailbox_update(&app, json!({"sortOrder": value})).await;
+        assert_eq!(body["updated"], json!({"mbx-archive": null}));
+        let v = jmap_call_on(
+            &app,
+            "Mailbox/get",
+            json!({"accountId": "account-1", "ids": ["mbx-archive"]}),
+            "g",
+        )
+        .await;
+        assert_eq!(v["methodResponses"][0][1]["list"][0]["sortOrder"], expected);
+    }
+}
+
+#[tokio::test]
+async fn mailbox_set_rejects_sharing_and_unknown_properties() {
+    let app = router();
+    for (path, value) in [
+        ("shareWith", Value::Null),
+        ("shareWith", json!({ "u1": { "mayReadItems": true } })),
+        ("shareWith/u1", json!({ "mayReadItems": true })),
+        ("shareWith/u1/mayReadItems", json!(false)),
+    ] {
+        let body = mailbox_update(&app, json!({ (path): value, "name": "Renamed" })).await;
+        let err = &body["notUpdated"]["mbx-archive"];
+        assert_eq!(err["type"], "invalidProperties", "{body}");
+        assert_eq!(err["properties"], json!([path]));
+        assert_eq!(body["oldState"], body["newState"]);
     }
 
     let body = mailbox_update(&app, json!({ "bogusB": 1, "bogusA": 2, "name": "X" })).await;
@@ -5398,8 +5459,7 @@ async fn mailbox_set_accepts_share_with_and_rejects_unknown_properties() {
         );
     }
 
-    // Nothing above renamed the mailbox: the rejected patches applied
-    // nothing, and the accepted rename kept the name.
+    // No rename in a refused patch took effect.
     let v = jmap_call_on(
         &app,
         "Mailbox/get",
@@ -5980,9 +6040,14 @@ async fn email_set_is_scoped_to_the_request_account() {
 }
 
 #[tokio::test]
-async fn malformed_destroy_refuses_the_entire_set_call() {
+async fn malformed_arguments_refuse_the_entire_set_call() {
     let app = multi_account_router();
     for (kind, id, patch) in [
+        (
+            "Email",
+            "email-primary-001",
+            json!({ "keywords/test": true }),
+        ),
         ("Mailbox", "mbx-primary-inbox", json!({ "name": "Renamed" })),
         (
             "CalendarEvent",
@@ -6000,18 +6065,22 @@ async fn malformed_destroy_refuses_the_entire_set_call() {
         let get_args = json!({ "accountId": "account-primary", "ids": [id] });
         let before = jmap_call_on(&app, &get, get_args.clone(), "get").await;
         assert_eq!(before["methodResponses"][0][1]["list"][0]["id"], id);
-        for destroy in [json!(id), json!([id, 7])] {
-            let response = jmap_call_on(
-                &app,
-                &set,
-                json!({
-                    "accountId": "account-primary",
-                    "update": { (id): patch },
-                    "destroy": destroy,
-                }),
-                "set",
-            )
-            .await;
+        for (key, bad) in [
+            ("create", json!([])),
+            ("update", json!(false)),
+            ("ifInState", json!(0)),
+            ("destroy", json!(id)),
+            ("destroy", json!([id, 7])),
+        ] {
+            let mut args = json!({
+                "accountId": "account-primary",
+                "update": { (id): patch },
+            });
+            if key == "update" {
+                args["destroy"] = json!([id]);
+            }
+            args[key] = bad;
+            let response = jmap_call_on(&app, &set, args, "set").await;
             let reply = &response["methodResponses"][0];
             assert_eq!(reply[0], "error", "{kind}: {reply}");
             assert_eq!(reply[1]["type"], "invalidArguments", "{kind}: {reply}");
@@ -6020,7 +6089,47 @@ async fn malformed_destroy_refuses_the_entire_set_call() {
                 before
             );
         }
+        let empty = jmap_call_on(
+            &app,
+            &set,
+            json!({
+                "accountId": "account-primary", "create": null, "update": null,
+                "destroy": null, "ifInState": null
+            }),
+            "empty",
+        )
+        .await;
+        let reply = &empty["methodResponses"][0];
+        assert_eq!(reply[0], set);
+        assert_eq!(reply[1]["oldState"], reply[1]["newState"]);
     }
+}
+
+#[tokio::test]
+async fn email_import_requires_an_emails_object_and_a_valid_state_guard() {
+    let app = router();
+    for mut args in [
+        json!({}),
+        json!({"emails": null}),
+        json!({"emails": []}),
+        json!({"emails": {}, "ifInState": false}),
+    ] {
+        args["accountId"] = json!("account-1");
+        let response = jmap_call_on(&app, "Email/import", args, "import").await;
+        let reply = &response["methodResponses"][0];
+        assert_eq!(reply[0], "error", "{reply}");
+        assert_eq!(reply[1]["type"], "invalidArguments", "{reply}");
+    }
+    let response = jmap_call_on(
+        &app,
+        "Email/import",
+        json!({"accountId": "account-1", "emails": {}, "ifInState": null}),
+        "import",
+    )
+    .await;
+    let reply = &response["methodResponses"][0];
+    assert_eq!(reply[0], "Email/import");
+    assert_eq!(reply[1]["oldState"], reply[1]["newState"]);
 }
 
 #[tokio::test]
@@ -6507,6 +6616,8 @@ async fn email_set_create_refuses_what_it_cannot_store() {
             "header:List-Post:asText",
         ),
         (json!({ "subject": "a\r\nBcc: x@example.com" }), "subject"),
+        (json!({ "keywords": [] }), "keywords"),
+        (json!({ "keywords": null }), "keywords"),
         (json!({ "keywords": { "$Deleted": true } }), "keywords"),
         (json!({ "sentAt": "yesterday" }), "sentAt"),
     ];
@@ -7003,6 +7114,21 @@ async fn jmap_header_only_draft_replacement_keeps_the_upload_identity() {
     let saved_at = "2026-02-01T12:30:00Z";
     let stale = post_jmap(app.clone(), import(&json!("stale"), saved_at)).await;
     assert_eq!(stale["methodResponses"][0][1]["type"], "stateMismatch");
+    let mistyped = post_jmap(app.clone(), import(&json!(false), saved_at)).await;
+    assert_eq!(
+        mistyped["methodResponses"][0][1]["type"],
+        "invalidArguments"
+    );
+    for (property, value) in [("keywords", json!([])), ("subject", json!("New subject"))] {
+        let mut request = import(&old["state"], saved_at);
+        request["methodCalls"][0][1]["emails"]["replacement"][property] = value;
+        let refused = post_jmap(app.clone(), request).await;
+        let result = &refused["methodResponses"][0][1];
+        let err = &result["notCreated"]["replacement"];
+        assert_eq!(err["type"], "invalidProperties", "{result}");
+        assert_eq!(err["properties"], json!([property]));
+        assert_eq!(result["newState"], old["state"]);
+    }
     let bad = post_jmap(app.clone(), import(&old["state"], "not a date")).await;
     assert_eq!(
         bad["methodResponses"][0][1]["notCreated"]["replacement"]["type"],

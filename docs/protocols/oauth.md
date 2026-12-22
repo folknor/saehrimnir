@@ -1,51 +1,33 @@
-# OAuth 2.0 mock protocol contract
+# OAuth 2.0
 
-Mock OAuth 2.0 provider mounted on the JMAP HTTP listener (the
-JMAP port from the readiness sentinel). Use `/oauth/token` for token exchange and `/oauth/userinfo` for account
-information. The mock accepts well-formed grants without validating
-`client_id`, `client_secret` or `redirect_uri`.
+Use the JMAP HTTP base from the [readiness file](../orchestration.md)
+for all three endpoints, even when testing another protocol. The
+provider is available with every fixture. By default you can use it
+to select accounts without requiring clients to authenticate.
 
-## Endpoints
+## Test a login and a failed refresh
 
-### `POST /oauth/token`
+Use `fixtures/jmap-oauth.toml` or add this block to your fixture.
+In Lua call `oauth({ enforce = true })` once. The issuer shown is the
+default and controls the userinfo `iss` claim independently of
+[OIDC discovery](discovery.md).
 
-Accepts both `application/x-www-form-urlencoded` and
-`application/json` bodies. Form bodies decode by the URL Standard
-rules (`+` is a space, a malformed `%XY` stays literal, a bare key is
-an empty value, a repeated key keeps its last value). Recognised
-`grant_type` values:
+```toml
+[oauth]
+enforce = true
+issuer = "https://saehrimnir.test/oauth"
+```
 
-- `authorization_code` - the harness drove `oauth.exchange_code`
-  and wants to swap a synthetic auth code for tokens.
-- `refresh_token` - the harness is rotating tokens.
-
-Any other `grant_type` -> 400 with
-`{"error": "unsupported_grant_type", ...}`.
-
-A `refresh_token` grant whose `refresh_token` has been REVOKED (see
-`/test/oauth/invalidate` below) -> 400 with
-`{"error": "invalid_grant", "error_description": "refresh token has
-been revoked"}`, minting nothing. So does one presenting an ACCESS
-token as its `refresh_token` - a live one, or any string in the
-`mock-access-` namespace, which is reserved for access tokens -
-with `"error_description": "presented token is not a refresh
-token"`. Both checks apply even when `account_id` is given. Those
-are the only ways a refresh fails: an unknown, never-issued refresh
-string still succeeds (it falls back to the primary account,
-matching the permissive baseline). The revocation rejection is what
-makes an unrecoverable provider auth failure reachable.
-
-Optional `account_id` field (form or JSON) binds the minted token
-to a specific declared `[[account]]`. Absent / empty: a
-`refresh_token` grant presenting a live refresh token binds to that
-token's account; otherwise the primary account. An unknown id -> 400 with
-`{"error": "invalid_request", ...}`. The Google-family listeners
-(Gmail, gcal, People) use the token's account on every read, so
-this knob is what enables Gmail / gcal / People multi-account
-testing. Real OAuth providers don't expose it; clients that don't
-set it get the single-account behaviour.
-
-Successful response (200):
+1. Send `POST /oauth/token` with `Content-Type: application/json` and
+   `{"grant_type":"authorization_code","code":"test"}`. On a fresh
+   server the first successful exchange returns HTTP 200 and the pair below.
+2. Send `Authorization: Bearer mock-access-1` to `GET /oauth/userinfo`
+   and the protocol endpoint, for example `GET /jmap/session`.
+3. Send `POST /test/oauth/invalidate` with JSON `{"token":"mock-access-1"}`.
+   Expect 204. Reusing the access token now gives 401 on both requests.
+4. Send `POST /oauth/token` with JSON
+   `{"grant_type":"refresh_token","refresh_token":"mock-refresh-2"}`.
+   Expect 400 `invalid_grant`. Exchange another code to recover.
 
 ```json
 {
@@ -57,130 +39,116 @@ Successful response (200):
 }
 ```
 
-Token strings are `mock-access-{n}` / `mock-refresh-{n}`, `n` from
-one counter that advances per token and that
-`POST /test/fixture/reset` rewinds to 0. Nothing from the request
-body enters a token. The same request sequence after a reset
-therefore reissues the same strings - possibly bound to different
-accounts, which is why a client must discard its credentials across
-a reset (`docs/orchestration.md`). `expires_in` is pinned at
-3600; the mock never advances time so tokens never expire on their
-own.
+The mock has no browser authorization endpoint, JWKS or signed JWTs.
+It ignores client credentials, redirect URI, state, nonce and PKCE.
+Scope and lifetime in the reply are fixed. Tokens never expire on
+their own.
 
-Token kinds do not cross: only an access token authenticates
-(userinfo, every bearer-enforced listener, IMAP / SMTP SASL), and
-only a refresh token binds a refresh grant.
+## POST /oauth/token
 
-### `GET /oauth/userinfo`
+Both grants issue a new pair of opaque tokens. A successful refresh
+leaves the old pair usable. Send a JSON object with string values
+(`application/json`) or a form (`application/x-www-form-urlencoded`).
+Non-string JSON fields are ignored. Invalid JSON or a non-object
+counts as an empty request. Other content types use form decoding,
+where `+` means space, malformed percent escapes stay literal, a bare
+key has an empty value and the last value of a repeated key wins.
 
-Userinfo, listener enforcement, and bearer-based account selection
-share one parser. The scheme is case-insensitive and requires one or
-more ASCII spaces before the token. A tab is allowed in surrounding
-field whitespace, but is invalid between the scheme and token. The
-token consists of one or more ASCII letters, digits, or characters
-from `-._~+/`, optionally followed by one or more `=` characters
-(RFC 6750 section 2.1 and RFC 9110 section 11.1).
+- `grant_type=authorization_code` accepts any code, even an omitted one.
+- `grant_type=refresh_token` accepts a live refresh token in
+  `refresh_token`. **Missing and unknown refresh tokens also succeed**
+  unless they fall under the refusals below. Use explicit invalidation to
+  exercise a failed refresh.
 
-Denials follow RFC 6750 section 3:
+To select an account, add `account_id` with a declared `[[account]]` id
+to either grant. For example, `grant_type=authorization_code&account_id=work`
+selects `work`. A nonempty explicit id takes precedence even on refresh.
+Otherwise a live refresh token keeps its account, and all other successful
+requests select the primary account. Only access tokens identify callers
+on protocol requests.
 
-- no `Authorization` header, or a non-Bearer scheme: 401, bare
-  `WWW-Authenticate: Bearer`, empty body;
-- a malformed Bearer header, a repeated `Authorization` field, or a
-  non-ASCII field value: 400,
-  `WWW-Authenticate: Bearer error="invalid_request"`, JSON
-  `{ error, error_description }`;
-- a token without an active access binding to a declared account
-  (unknown, invalidated, a refresh token, or bound to an undeclared account): 401,
-  `WWW-Authenticate: Bearer error="invalid_token"`, JSON
-  `{ error, error_description }`.
+Errors return HTTP 400 with JSON `error` and `error_description`, without
+issuing tokens. Checks run in this order.
 
-200 returns the token's account claims:
+| Condition | `error` |
+|---|---|
+| Missing or unsupported `grant_type` | `unsupported_grant_type` |
+| Unknown nonempty `account_id` | `invalid_request` |
+| Explicitly revoked refresh token on a refresh grant | `invalid_grant` (`refresh token has been revoked`) |
+| Refresh grant presenting an access token or any string starting with `mock-access-` | `invalid_grant` (`presented token is not a refresh token`) |
+
+## GET /oauth/userinfo
+
+This endpoint always requires a valid bearer. With the example fixture,
+the successful response is HTTP 200 with these claims. Both `email` and
+`name` come from the selected account's `name`, and `sub` is its id.
 
 ```json
 {
-  "sub": "<token-account.id>",
-  "email": "<token-account.name>",
+  "sub": "account-1",
+  "email": "test@example.com",
   "email_verified": true,
-  "name": "<token-account.name>",
-  "iss": "<fixture.oauth.issuer>"
+  "name": "test@example.com",
+  "iss": "https://saehrimnir.test/oauth"
 }
 ```
 
-Email and name both source from the token's account `name` field
-(which is email-shaped, see `docs/fixture-format.md`).
+## POST /test/oauth/invalidate
 
-### `POST /test/oauth/invalidate`
+Send JSON `{"token":"..."}` without authentication. An active token
+gives 204. An unknown or already removed token gives 404.
 
-Test-only admin route. Body `{"token": "..."}`. Removes the token
-from the active set so subsequent userinfo / bearer-enforced
-requests reject it.
+- Invalidate an access token to remove it and revoke the refresh token
+  issued in the same response. Other pairs for the account survive.
+- Invalidate a refresh token alone to make the next refresh fail while
+  the paired access token continues to work.
 
-- 204 on success
-- 404 if the token wasn't active
+**Discard cached credentials across `POST /test/fixture/reset`.** Reset
+clears active tokens and revocations and restarts the shared numeric
+counter for `mock-access-{n}` and `mock-refresh-{n}`. The same strings
+can reappear bound to different accounts.
 
-Revocation cascade: invalidating a token also REVOKES the associated
-refresh token(s). Invalidating an access token revokes the refresh
-token minted alongside it on the same `/oauth/token` response;
-invalidating a refresh token revokes it directly. A revoked refresh
-token is rejected by the `refresh_token` grant with
-`400 invalid_grant` (see `/oauth/token` above). So a gate that invalidates an
-account's access token forces an unrecoverable auth failure: the
-client's follow-up `refresh_token` grant fails instead of minting a
-fresh access token. Only explicitly invalidated refresh tokens are
-revoked; an unknown-but-not-revoked one keeps the primary fallback. `POST /test/fixture/reset` clears the revoked
-set along with the active tokens.
+## Bearer enforcement
 
-## Bearer enforcement on mail listeners
+With `enforce = false` (the default), endpoints that select accounts
+by bearer still use a recognised access token. Otherwise they fall back
+to the primary account. With enforcement on, protected endpoints require
+a live access token for a declared account. The protocol still determines
+which account a request addresses. For instance, a bearer selects JMAP
+session defaults while a method's `accountId` can name another account.
 
-Gated by `fixture.oauth.enforce`, default `false` (no auth checked).
-With enforcement off, bearer-based account selection still uses a
-valid account binding when available and falls back to the primary
-account otherwise.
+Send one `Authorization` header. The scheme is case-insensitive.
+Separate `Bearer` and the token with one or more ASCII spaces. A tab
+is allowed in surrounding whitespace only. The token needs one or more
+ASCII letters, digits or characters from `-._~+/`, optionally followed
+by trailing `=` padding.
 
-When `true`, a refused request is classified exactly as userinfo
-classifies it (`oauth::BearerFailure`, one rule for every listener):
-
-| Request carries | Status | `WWW-Authenticate` |
+| Request | HTTP | `WWW-Authenticate` |
 |---|---|---|
-| no `Authorization`, or a non-Bearer scheme | 401 | `Bearer` |
-| a malformed Bearer header, a repeated field, or a non-ASCII field value | 400 | `Bearer error="invalid_request"` |
-| a token without an active access binding to a declared account | 401 | `Bearer error="invalid_token"` |
+| No header or another scheme | 401 | `Bearer` |
+| Malformed Bearer value, repeated header or non-ASCII value | 400 | `Bearer error="invalid_request"` |
+| Unknown or invalidated token, refresh token or undeclared account | 401 | `Bearer error="invalid_token"` |
 
-Each listener keeps its own body envelope, with the class status in
-it where the envelope carries one:
+Userinfo returns an empty body for the bare challenge and JSON
+`{error, error_description}` for the other two. With enforcement on,
+these protocol endpoints use the same statuses and challenges.
 
-- Microsoft Graph `/v1.0/...` -> the Graph error envelope
-  `{"error": {"code": "InvalidAuthenticationToken", "message": "..."}}`.
-- Gmail `/gmail/v1/...`, Google Calendar `/calendar/v3/...` and People
-  `/v1/...` -> the Google error envelope (reason `authError`,
-  `error.code` the HTTP status; People adds its canonical
-  `error.status`).
-- CalDAV, CardDAV (every verb) and EWS + Autodiscover
-  (`/EWS/Exchange.asmx`, `/[Aa]utodiscover/...`) -> empty body, the
-  status and challenge alone. DAV has no shared response-body schema,
-  and a SOAP client classifies the HTTP status before parsing any
-  body. EWS answers identically on the dedicated listener and the
-  co-mount on the Graph listener (the EWS router carries its own
-  layer, because it is merged into the Graph router after Graph's
-  layers wrap it).
-- JMAP `/jmap/session`, `/jmap/api`, and `/jmap/download/*` use
-  `routes::enforce_bearer` and return the JMAP problem body
-  `{"type": "urn:ietf:params:jmap:error:forbidden", "status": 401,
-  "detail": "..."}`, with `status` and the challenge set by the class.
-- IMAP and SMTP are unaffected; they have their own auth surfaces.
+| Protected endpoints | Denial body |
+|---|---|
+| JMAP `/.well-known/jmap`, `/jmap/session`, `/jmap/api`, uploads and downloads | JSON `type: "urn:ietf:params:jmap:error:forbidden"`, `status`, `detail` |
+| Microsoft Graph including OneDrive | Graph error with `error.code = "InvalidAuthenticationToken"` and a message |
+| Gmail including Google Drive, Google Calendar, People | Google error with reason `authError` and HTTP status in `error.code`. People also sets `error.status` |
+| CalDAV and CardDAV, plus EWS and Exchange Autodiscover on their own listener and on Graph | Empty |
 
-The bearer must be an active access token bound to an account the fixture
-declares. This also applies to tokens minted directly in the store. A refused
-request never reaches a listener's request tap, so it records no row
-in `GET /test/requests` and fires no announce trigger (the response
-file sink still sees it). `POST /test/fixture/reset` clears the
-store along with the request and submission logs.
+Bearer refusals do not produce protocol [request log](../request-log.md)
+entries or fire announce triggers. The HTTP response log still sees them.
 
-## Unsupported OAuth features
+The following exceptions matter when testing enforcement.
 
-- No `/oauth/authorize` endpoint. The mock accepts any `code` value
-  at `/oauth/token`; drive it headless via the harness.
-- No `/oauth/jwks`, no signed JWTs. Tokens are opaque strings.
-- No PKCE, no state-parameter checking, no nonce echo.
-- No multiple-account-per-token. A minted token names one account
-  for its lifetime; mint a fresh token to change account.
+- Opening a OneDrive or Google Drive upload session requires a bearer.
+  The returned upload session URL works without one.
+- `/jmap/ws` uses the bearer for account selection only. The token
+  endpoint, `/test/*`, account discovery on the JMAP listener and
+  fixture [downloads](../downloads.md) remain public.
+- [IMAP](imap.md) and [SMTP](smtp.md) keep their own SASL behaviour.
+  A bearer can select an account without enforcement.

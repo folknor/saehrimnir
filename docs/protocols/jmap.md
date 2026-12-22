@@ -1,59 +1,184 @@
-# JMAP mock protocol contract
+# JMAP
 
-## Connection
+Fetch `GET /.well-known/jmap` or `GET /jmap/session` on the JMAP HTTP
+base in the [readiness file](../orchestration.md). Both return the
+session JSON directly. Use its `apiUrl` for method calls.
 
-- Session discovery uses `GET /.well-known/jmap` or `GET /jmap/session`.
-- Auth is bearer (OAuth) or basic. The listener accepts any header
-  unless the fixture sets `[oauth] enforce = true`
-  (`docs/protocols/oauth.md`). The `/jmap/ws` upgrade is
-  never enforced.
+- For mail sync, see [reading mail](#reading-mail), [queries](#queries),
+  [state and changes](#state-and-changes) and [push](#websocket-push).
+- For sending, see [uploads and import](#uploads-and-import),
+  [editing mail and mailboxes](#mail-writes), [identities](#identities)
+  and [submissions](#submissions).
+- For other data, see [JMAP calendars](jmap-calendar.md),
+  [JMAP contacts](jmap-contacts.md) and [account owners](#principals).
+- For harnesses, see [failures and logging](#failures-and-logging) and
+  [advertised limits](#advertised-limits).
 
-## Session resource
+## First request
 
-The session lists the fixture accounts with their names and personal/shared flags.
+With `fixtures/jmap-small.toml`, send this JSON to `POST /jmap/api`
+with `Content-Type: application/json`.
 
-`primaryAccounts` holds `core`, `mail` and `submission` for the caller,
-plus `calendars` / `contacts` when the caller's account has a calendar /
-contact folder. Principals and websocket have no entry. The caller is
-the bearer's account (`oauth::account_from_bearer`), falling back to the
-fixture primary without a bearer or with an unknown token, so a
-secondary account's bearer sees itself as the default scope. `username`
-resolves the same way.
+```json
+{
+  "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+  "methodCalls": [
+    ["Mailbox/get", {"accountId":"account-1"}, "boxes"],
+    ["Email/query", {"accountId":"account-1","filter":{"inMailbox":"mbx-inbox"}}, "inbox"],
+    ["Email/get", {"accountId":"account-1","ids":["email-002"],"fetchTextBodyValues":true}, "read"]
+  ]
+}
+```
 
-Capabilities the session MUST advertise:
+Expect HTTP 200. In `methodResponses`, look for the same call ids in
+order. The first result lists Inbox and Archive. The second has
+`ids: ["email-002","email-001"]` in newest-first order. The third has
+`list[0].bodyValues["email-002:text"].value` equal to `Reply body.`.
+For other fixtures, query first and pass the returned ids in a follow-up
+get. The mock has [limited result reference support](#creation-references).
 
-- `urn:ietf:params:jmap:core`
-- `urn:ietf:params:jmap:mail`
-- `urn:ietf:params:jmap:calendars` - advertised iff the fixture
-  carries any `[[calendar]]` entry.
-- `urn:ietf:params:jmap:contacts` - advertised iff the fixture carries
-  any `[[contact_folder]]`; gates `AddressBook/*` and `ContactCard/*`.
-- `urn:stalwart:jmap` - advertised iff `[jmap] stalwart_jmap = true`
-  (see "Search-filtered `Email/query`").
+Each response is `[methodName, result, callId]` or
+`["error", {"type":"..."}, callId]`. Later calls still run after a
+method error. A successful method may also report individual failures
+such as `notFound` or `notCreated`. A batch runs in order without
+rollback across methods. An implicit `Email/set` response follows its
+submission under the same call id.
 
-- `urn:ietf:params:jmap:principals` - advertised unconditionally.
-  Principals are a property of the server, not of what the fixture
-  declares, and every fixture has at least one account with an owner.
-- `urn:ietf:params:jmap:submission` - advertised with a non-zero
-  `maxDelayedSend` in each account's `accountCapabilities`. The primary
-  Submission account's window enables scheduled send. Draft send also
-  checks the draft owner's window, and rescheduling uses the window of
-  the account that owns the submission.
-- `urn:ietf:params:jmap:websocket` - advertised, `{ url: ws://.../jmap/ws,
-  supportsPush: true }`; `GET /jmap/ws` upgrades with subprotocol `jmap`
-  and pushes RFC 8620 §7.1 `StateChange` frames.
+## Session and accounts
 
-## Inventory and state
+By default you can omit authentication. A valid [OAuth](oauth.md)
+access token selects the caller for `username` and `primaryAccounts`.
+Without a recognised bearer the caller defaults to the fixture primary.
+With `[oauth] enforce = true`, both session URLs, the API, uploads and
+downloads require a valid bearer. Basic authentication cannot satisfy
+that check.
 
-`Mailbox/query` and `Email/query` support positional and anchor paging.
-Resolve continuation anchors against the filtered, sorted result set.
-An `anchorOffset` of 1 starts after the anchor, and a missing anchor
-returns `anchorNotFound`. An exhausted query returns an empty ids array.
-`Mailbox/get` and `Email/get` include `state` even for an empty ids array.
+**Pass a string `accountId` on each method.** The session default helps
+the client choose it. Omitting it gives `invalidArguments`. An unknown
+account gives `accountNotFound`. The bearer does not restrict which
+declared account a method or blob path can name.
 
-## `Email/get` property list
+The session lists all accounts with `name`, `isPersonal` from the
+fixture and `isReadOnly: false` even on shared accounts.
+The following capability names use the `urn:ietf:params:jmap:` prefix.
 
-The standard RFC 8621 §4.1 properties:
+| Capability | Availability |
+|---|---|
+| `core` | Session limits and collations |
+| `mail` | Every account |
+| `submission` | Every account, with `maxDelayedSend: 31536000` seconds and empty `submissionExtensions` |
+| `principals` | Session and caller's account. Every account advertises `principals:owner` |
+| `websocket` | Session, with `supportsPush: true` |
+| `calendars` | Accounts with a listed calendar |
+| `contacts` | Accounts with a contact folder |
+
+The last two appear at session level when any account has them.
+`primaryAccounts` names the caller for core, mail and submission,
+plus calendars and contacts when available on that account.
+The optional `urn:stalwart:jmap` extension enables extra date filters
+in [mail search](#mail-search).
+
+The session `state` and API `sessionState` are the same `sess-<16 hex>`
+token. A change means the client should fetch the session again, for
+example after losing a capability. Switching bearers or changing only
+message data leaves it unchanged. Use the account's data state for
+incremental sync.
+
+## Principals
+
+To resolve the owner of a shared account, find its
+`urn:ietf:params:jmap:principals:owner` capability in
+`accounts[accountId].accountCapabilities`. Send `Principal/get` with
+the block's `accountIdForPrincipal` as `accountId` and its
+`principalId` in `ids`.
+
+The caller's account hosts the principal view. The session's
+`urn:ietf:params:jmap:principals` capability includes that account id
+and `currentUserPrincipalId`. Each fixture account has one owner
+with id `principal-<accountId>`, type `individual` and both `name`
+and `email` set to the account name. Omit `ids` to list all owners.
+The response includes the request account's `state`, even when
+looking up another account's owner.
+
+## Supported methods and limits
+
+| Type | Methods |
+|---|---|
+| Mailbox, Email | get, query, changes, set. Email also supports import |
+| Thread | get, changes |
+| Identity | get, changes, set |
+| EmailSubmission | get, query, set |
+| Principal, ParticipantIdentity, AddressBook | get |
+| Calendar | get, changes |
+| [CalendarEvent](jmap-calendar.md), [ContactCard](jmap-contacts.md) | get, query, changes, set |
+
+For a known account, `Mailbox/queryChanges` and `Email/queryChanges`
+give `cannotCalculateChanges`. Other unlisted methods normally return
+`unknownMethod`, including other `/queryChanges`, `Core/echo`, `Email/copy`,
+`Email/parse`, `SearchSnippet/get`, `Blob/*`, `VacationResponse/*`,
+`Quota/get`, `SieveScript/*` and `ShareNotification/*`.
+
+### Advertised limits
+
+| Core limit | Value | When exceeded |
+|---|---:|---|
+| `maxCallsInRequest` | 16 | HTTP 400 before any calls run or log |
+| `maxSizeRequest` | 10,000,000 bytes | HTTP 400 for oversized API JSON |
+| `maxSizeUpload` | 50,000,000 bytes | HTTP 413 |
+| `maxConcurrentRequests` | 4 | HTTP 429 |
+| `maxConcurrentUpload` | 4 | HTTP 429 |
+| `maxObjectsInGet` | 500 | Method error `requestTooLarge` |
+| `maxObjectsInSet` | 500 | Method error `requestTooLarge` before any writes |
+
+HTTP 400 and 429 limit responses use `application/problem+json` with
+`type: "urn:ietf:params:jmap:error:limit"`, `limit`, `status` and
+`detail`. API and upload concurrency limits are separate, each shared
+across accounts and including time spent reading the body.
+
+An explicit get counts requested ids. An all-records get checks the
+full list and never truncates it. A set counts create, update and
+destroy entries together. Implicit responses and actions on submission
+success do not count towards call or object limits. `Email/import`
+has no set object cap. Explicit id counts, set counts and `maxChanges`
+validation precede Lua overrides. A Lua error override takes precedence
+over the all-records result size check.
+
+## Failures and logging
+
+- To fail the next session fetch, send `POST /test/jmap/fail-open`
+  with JSON `{"count":1}`. Either session URL consumes a failure before
+  bearer checks. The default status is 503. See the
+  [control plane](../orchestration.md) for sticky failures and reset.
+- A malformed API JSON body gives HTTP 400, a wrong envelope shape
+  (such as missing `using` or `methodCalls`) gives 422, and a non-JSON
+  media type gives 415. Use arrays of capability strings and
+  `[name, arguments, callId]` triples with string names and call ids.
+- The [request log](../request-log.md) has one `jmap` row per explicit
+  method in an admitted batch, including method errors. Look for
+  `detail.call_id`, and when supplied, `account_id` and nonempty string
+  lists from `ids` and `properties`. Uploads log `Blob/upload` with
+  `account_id`. Session fetches and downloads produce no method rows.
+
+In a [Lua fixture](../lua.md), register the exact method name with
+`on("jmap", "Email/query", fn)`. The hook sees `req.call_index` and,
+when supplied, `req.account_id` and `req.ids` (a 1-based list of
+strings). Return nil to continue normally. Returning
+`{ status = "serverFail", message = "Try again" }` replaces the method
+with an error using those values as `type` and `description`. A
+callback failure gives `serverFail` too.
+
+## Reading mail
+
+`Email/get` and `Mailbox/get` return `accountId`, `state`, `list` and
+`notFound`. Omit `ids` or send null to list all within the
+[limits](#advertised-limits). Use `ids: []` for state alone. A string
+array selects records in request order, including repeated ids.
+Missing and foreign ids appear in `notFound`. IMAP `\Deleted` hides
+messages from JMAP, including counts and downloads.
+
+### Email/get
+
+Every email includes these properties.
 
 ```
 id, blobId, threadId, mailboxIds, keywords, size, receivedAt,
@@ -62,176 +187,100 @@ replyTo, subject, sentAt, hasAttachment, preview, textBody,
 htmlBody, attachments
 ```
 
-The mock always emits that full set; the `properties` list is not
-projected. `messageId` / `inReplyTo` / `references` are the parsed
-MessageIds form (RFC 8621 §4.1.2.5), so bare ids without angle
-brackets, whatever spelling the fixture stores. `sender` is
-`header:Sender:asAddresses` by definition (§4.1.4); the Email has no
-Sender slot, so it is read from the assembled header block (`null`
-when the message has no Sender field).
+A narrower `properties` list still returns all these fields.
+`mailboxIds` and `keywords` map names to true. `receivedAt` and
+`sentAt` are UTC strings at second precision. `subject` and `preview`
+can be null. Address lists contain `{name, email}` objects and message
+id lists contain bare ids without angle brackets. Empty lists for these
+address and message id fields normally read as null. `sender` comes
+from the Sender header.
 
-Request `headers` for the ordered message header list with raw
-values including leading whitespace and folds. `bodyStructure` projects the
-shared MIME tree. Its root carries the message headers, nested parts
-carry their MIME headers, and the leaves use the same part and blob ids
-as `textBody`, `htmlBody`, and `attachments`. Multipart nodes have null
-part and blob ids. The mock emits both properties on request. Raw
-overrides return null for `bodyStructure` until raw MIME projection
-lands.
+### Headers
 
-A message carrying IMAP `\Deleted` (the fixture keyword `$deleted`) is
-not visible over JMAP at all (RFC 8621 §4.1.1, a MUST): see
-"IMAP `\Deleted` is invisible to JMAP" below.
+Add `headers` to `properties` for ordered message headers with raw
+values including leading whitespace and folds. Request individual
+fields as `header:{name}[:as{Form}][:all]`, for example
+`header:List-Unsubscribe:asURLs`.
 
-Custom header properties (`header:{name}[:as{Form}][:all]`,
-`src/jmap_headers.rs`) are served when, and only when, `properties`
-names them; none is emitted unrequested:
+Use `asRaw` (the default) on any header. The following headers limit
+the parsed forms. Other headers allow any of the listed forms.
 
-- Every requested header property is validated before any id is
-  looked at, even for an empty `ids`: the syntax, a known form
-  (`asRaw` / `asText` / `asAddresses` / `asGroupedAddresses` /
-  `asMessageIds` / `asDate` / `asURLs`, `Raw` when omitted), and the
-  form being one §4.1.2 permits on that header (e.g. `asURLs` on
-  `List-Unsubscribe`, never `asText`). A `properties` that is not an
-  array of strings, or any bad header property, is `invalidArguments`.
-- The response key is the property exactly as requested; the header
+| Header | Parsed form |
+|---|---|
+| Subject, Comments, Keywords | `asText` |
+| From, Sender, Reply-To, To, Cc, Bcc and their Resent variants except Resent-Reply-To | `asAddresses` or `asGroupedAddresses` |
+| Message-ID, Resent-Message-ID, In-Reply-To, References | `asMessageIds` |
+| Date, Resent-Date | `asDate` |
+| List-Help, List-Unsubscribe, List-Subscribe, List-Post, List-Owner, List-Archive | `asURLs` |
+| Return-Path, Received | Raw only |
+
+- An invalid header property gives `invalidArguments` even for
+  `ids: []`. Supply `properties` as a string array or null.
+- The response key is the property exactly as requested. The header
   name matches case-insensitively. The last instance is served, or all
   of them in order with `:all`. An absent header is `null` (`[]` with
   `:all`).
-- Values are read from the ASSEMBLED message's header block, the bytes
-  IMAP `BODY[HEADER]` and the `blob-<id>` download serve. For an
-  ordinary fixture email that block is rendered from the canonical
-  fields, so the parsed forms agree with the convenience properties.
-  For a raw message (`body_raw_bytes`, `Email/import`,
-  `POST /test/email`, every raw delivery) it is the raw block, while
-  `from` / `subject` / ... stay canonical - the raw-bytes escape hatch
-  in `docs/fixture-format.md`.
+- Values come from the actual message header block, also available
+  from IMAP `BODY[HEADER]` and the whole-message download. With a
+  fixture `body_raw_bytes` override, `from` and `to` also use those
+  headers. Other fields such as `subject` may still reflect separate
+  fixture values.
 - `asRaw` keeps the leading whitespace and internal folds and drops the
-  final CRLF; `asText` unfolds, decodes RFC 2047 words, trims and
-  NFC-normalises. The typed decoding is `mail-parser`'s
-  `HeaderForm::parse`.
+  final CRLF. `asText` unfolds, decodes RFC 2047 words, trims and
+  NFC-normalises.
 
-`size` is the octet count of the assembled message (what the
-`blob-<id>` download serves and IMAP reports as `RFC822.SIZE`),
-derived at read time; a fixture cannot author it. The `created`
-entries of `Email/set` and `Email/import` (`id`, `blobId`, `threadId`,
-`size`) are read off the stored email, so they agree with `Email/get`.
+### Bodies and attachments
 
-`Email/import` projects Cc, Bcc and Reply-To mailbox lists from the
-uploaded message. A valid Date header supplies `sentAt`. A missing or
-invalid Date falls back to `receivedAt`. Import honors the supplied
-`receivedAt` and rejects a stale `ifInState`. Import stores the
-uploaded octets verbatim and keeps the upload blob id in both the
-created response and `Email/get`. That id downloads the stored message
-under the importing account. Parsed MIME parts are available in `bodyStructure`,
-`textBody`, `htmlBody` and `attachments`.
+Set `fetchTextBodyValues`, `fetchHTMLBodyValues` (also accepted as
+`fetchHtmlBodyValues`) or `fetchAllBodyValues` to true. Without these
+flags `bodyValues` is absent. Match each `textBody` or `htmlBody`
+part's `partId` to a `bodyValues` entry containing `value`,
+`isEncodingProblem` and `isTruncated: false`. The mock ignores
+`maxBodyValueBytes`. Asking for all values includes both body lists,
+without attachment data.
 
-`fetchTextBodyValues` / `fetchHTMLBodyValues` select body values on
-`Email/get` (RFC 8621 §4.2.2). The mock also accepts the non-RFC spelling
-`fetchHtmlBodyValues`.
+- Structured messages list each stored representation separately.
+  Plain text uses `<id>:text`, HTML uses `<id>:html`. If neither is
+  stored, the message has an empty plain part.
+- Parsed raw deliveries, including imports, can have multiple parts
+  with ids like `<id>:raw-<index>`. Values are decoded text. The part
+  blob and its size use transfer-decoded bytes before text conversion.
+- The opaque `body_raw_bytes` fixture override exposes the whole block
+  as one plain part. This fixture field is a UTF-8 string. Use the message blob for the original bytes.
+- Include `bodyStructure` in `properties` for the MIME tree. The root
+  carries message headers and nested parts carry MIME headers. Leaves
+  share ids with the part lists. Multipart nodes have null part and
+  blob ids. An opaque override gives null for the tree.
+- `attachments` lists parts with `blobId`, `name`, `type`, `size`,
+  `cid`, `partId`, `isInline` and `disposition`. Inline parts use
+  `disposition: "inline"`.
 
-Body lists: `textBody` holds the plain leaf (`<id>:text`, blob
-`blob-<id>-text`) when one is stored and `htmlBody` the HTML leaf
-(`<id>:html`, blob `blob-<id>-html`) when one is stored; each list is
-empty otherwise. This departs from RFC 8621 §4.1.4's suggestion of
-listing a lone leaf in both. A message with neither stored serves an empty plain
-leaf. A raw-bytes email serves its whole raw block as the plain value.
-Each body blob downloads exactly the value (and size) its list
-reports. Every generated blob id names one email's bytes: the
-fixture never holds an email id or attachment blob id that would make
-two of them spell the same string (`docs/fixture-format.md`
-"Generated blob ids").
+### Mailbox/get
 
-## Fields returned by `Email/get` responses
+Every mailbox includes `id`, `name`, nullable `parentId` and `role`,
+`sortOrder` (default 0), `isSubscribed`, `myRights` and four counts.
+The `properties` argument does not narrow the response. Roles are
+`inbox`, `archive`, `drafts`, `sent`, `trash`, `junk` and `important`.
+All nine rights are true (`mayReadItems`, `mayAddItems`, `mayRemoveItems`,
+`maySetSeen`, `maySetKeywords`, `mayCreateChild`, `mayRename`,
+`mayDelete`, `maySubmit`).
 
-Fields per email:
+The four counts are `totalEmails`, `unreadEmails`, `totalThreads` and
+`unreadThreads`. Unread means neither `$seen` nor `$draft`. A thread
+counts as unread in a mailbox if it has a visible member there and
+an unread message anywhere in the thread. For Trash only unread
+messages in Trash count. For other mailboxes, ignore unread messages
+filed exclusively in Trash.
 
-- `id` - required, errors if missing.
-- `threadId` - required, errors if missing.
-- `from` - ordered array of `{name, email}`.
-- `to`, `cc`, `bcc`, `replyTo` - arrays of `{name, email}`.
-- `subject`, `preview` - strings, both optional.
-- `sentAt`, `receivedAt` - RFC3339 strings per RFC 8621 §4.1.1
-  (`receivedAt` is `UTCDate`, "Z"-suffixed; `sentAt` is `Date`, which
-  may carry an offset but the mock emits the "Z"-suffixed UTC form
-  since fixture timestamps are UTC). `date` defaults to `sentAt`,
-  falls back to `receivedAt`. `internalDate` is `receivedAt`.
-- `keywords` - map; `$seen` -> read, `$flagged` -> starred. Non-`$`
-  keys become user category labels.
-- `mailboxIds` - map of mailbox id to `true`.
-- `hasAttachment`, `size` - direct.
-- `messageId`, `references`, `inReplyTo` - arrays of strings; joined
-  with spaces for DB storage.
-- `textBody`, `htmlBody` - arrays of `EmailBodyPart`. Each has
-  `partId` and `type`. Parts with `type: "text/x-amp-html"` are
-  **skipped** by the client (`parse.rs`).
-- `bodyValues` - map keyed by `partId`, value
-  `{ "value": "<body string>" }`. Client looks up by `partId` from
-  the `textBody`/`htmlBody` arrays.
-- `attachments` - array of `EmailBodyPart`. Reads `blobId` (required),
-  `name`, `type`, `size`, `cid`, `disposition`. `disposition: "inline"`
-  marks inline attachments.
+## Queries
 
-## Fields returned by `Mailbox/get` responses
-
-Fields per mailbox:
-
-- `id` - required.
-- `name` - string, falls back to `"(unnamed)"`.
-- `role` - enum. Recognized values:
-  `inbox, archive, drafts, sent, trash, junk, important`.
-  Anything else stringifies to `"other"` and is treated as a generic
-  user folder.
-- `parentId` - optional string; resolved against the mailbox list to
-  build the parent label id.
-- `myRights` - object with these booleans:
-  `mayReadItems, mayAddItems, mayRemoveItems, maySetSeen,
-   maySetKeywords, mayCreateChild, mayRename, mayDelete, maySubmit`.
-- `isSubscribed` - boolean.
-- `state` - top-level on the response, NOT per-mailbox. Returned by
-  the wrapping `Mailbox/get` response.
-
-Counts (`totalEmails`, `unreadEmails`, etc.) and `sortOrder` are not
-read by the parser, but the mock still emits them. Either way works.
-The counts follow RFC 8621 §2.1 over the JMAP-visible emails: unread
-means neither `$seen` nor `$draft`; `unreadThreads` counts a thread
-with a member in the mailbox when ANY email of that thread is unread,
-wherever it is filed, except that an email only in the Trash-role
-mailbox does not make a thread unread for another mailbox, and only an
-email in Trash does for Trash.
-
-## `Email/query` shape
-
-Supported arguments
-
-- `accountId` - defaulted to the session's primary mail account.
-- `filter` - omitted in primary and account-wide foreign inventory.
-  A legacy per-mailbox foreign scope sends `inMailbox`. Per RFC 8621
-  §4.4.1, `after`/`before` filters are `UTCDate` strings (RFC3339, "Z"-suffixed,
-  e.g. `"2026-01-15T11:00:00Z"`). The mock parser also accepts a
-  unix-seconds integer for legacy callers. The string form is held to
-  RFC 8620 §1.4 exactly - upper-case `T` and `Z`, `Z` only (`+00:00`
-  is the same instant but not a `UTCDate`), a fraction only when
-  non-zero and without trailing zeros - else `invalidArguments`; the
-  fraction is compared at full precision. `after` is inclusive
-  (`receivedAt >= after`); `before` is exclusive (`receivedAt < before`).
-  `inMailbox` selects mail in the named mailbox. Search conditions and
-  operators are described below.
-- `sort` honours the RFC 8621 §4.4.2 comparators its fixture data carries:
-  `receivedAt`, `sentAt`, `size`, `from` / `to` (first address's name,
-  else its email), `subject` (base subject: leading `Re:` / `Fw:` /
-  `Fwd:` and trailing `(fwd)` stripped; RFC 5256 `[blob]` prefixes are
-  not), `hasKeyword`, `allInThreadHaveKeyword`,
-  `someInThreadHaveKeyword` (all three require `keyword`; the thread
-  forms look at every email of the thread in the account, not just the
-  filtered set). The common comparator rules below apply to
-  `from`, `to`, and `subject` as the text keys. `id` ascending is
-  always the final tiebreak. A missing keyword for a keyword
-  comparator returns `invalidArguments`. **With no `sort`
-  the order is `receivedAt` descending, `id` lexicographic tiebreak**.
-- `position`, `anchor`, `anchorOffset` and `limit` follow the common
-  query rules below. When an anchor is supplied, the window starts
-  at its index in the current result set plus the offset.
+To continue, set `anchor` to the last returned id and `anchorOffset`
+to 1. The anchor takes precedence over `position` and must still appear
+in the filtered, sorted results, otherwise the call fails with
+`anchorNotFound`. An exhausted query returns empty `ids`. The result
+contains `accountId`, `queryState`, `canCalculateChanges: false` and
+`position`. Request `calculateTotal: true` for `total`. Each page reads
+the current account data, so `queryState` can change during a walk.
 
 The [common query rules in RFC 8620 section 5.5](https://www.rfc-editor.org/rfc/rfc8620.html#section-5.5)
 apply across the mock's query methods. `calculateTotal` defaults to
@@ -243,9 +292,13 @@ limit is an RFC 8620 `UnsignedInt`. If the mock applies a default or
 reduces a requested limit, the response includes the applied `limit`.
 Email, contact and calendar queries default to 50 and cap explicit
 limits at 256. Mailbox queries cap explicit limits at 256. Submission
-queries serve the requested limit as-is.
+queries serve the requested limit as-is. For an empty page past the
+end, Email, ContactCard and CalendarEvent keep the requested position
+within the JMAP integer range. Mailbox and EmailSubmission clamp it
+to the result count.
 
-All five queries accept a comparator array or null for `sort`. A comparator requires a string `property`.
+All five queries accept a comparator array or null for `sort`.
+A comparator requires a string `property`.
 `isAscending` defaults to true and requires a Boolean when sent.
 `collation` requires a string when sent. Malformed fields return
 `invalidArguments`. Unsupported sort properties or text collations
@@ -257,33 +310,40 @@ selects the mock's Unicode lowercase ordering. A collation name affects only
 `String` keys. Dates, times, numbers, booleans and opaque ids keep
 their type-specific order.
 
-Response fields
+### Email/query
 
-- `ids` - array of email ids.
-- `queryState` - NOT pinned: ordinary delivery moves it, and the
-  anchor (not the state) is what keeps the walk coherent.
-- Loop terminates when `ids` comes back EMPTY (not on a partial
-  page - a partial page still advances the anchor and re-queries).
-- A page that contains the previous page's anchor id ends the walk
-  with a contract violation. `anchorOffset: 1` must exclude that id.
+Omit `filter` for an account-wide inventory. Use `inMailbox` to select
+a mailbox. `after` includes messages received at the bound. `before`
+excludes them. Both compare `receivedAt` at full precision. Send a
+UTCDate such as `2026-01-15T11:00:00Z` or a Unix-seconds integer.
+Strings require uppercase `T` and `Z`, with no numeric offset. A
+fraction must be nonzero with no trailing zeros. Malformed dates give
+`invalidArguments`.
 
-So the mock must:
-- Honor `position` and `limit`, AND honor `anchor`/`anchorOffset` -
-  an unknown anchor is a hard `anchorNotFound` error, never a silent
-  fallback to `position`.
-- Return a stable `queryState` while the fixture is unmutated.
-- Return an empty `ids` array once the anchor is the last match, so
-  the loop exits.
+The default order is newest `receivedAt` first. The final tiebreak
+is always ascending id. Use these `sort` properties in comparator order.
 
-### Search-filtered `Email/query`
+| Property | Sort key |
+|---|---|
+| `receivedAt`, `sentAt`, `size` | Instant or byte count |
+| `from`, `to` | First address's display name, falling back to its email |
+| `subject` | Base subject with leading `Re:`, `Fw:`, `Fwd:` and trailing `(fwd)` stripped. Leading bracket tags stay |
+| `hasKeyword` | Whether the message has the named keyword |
+| `allInThreadHaveKeyword`, `someInThreadHaveKeyword` | All or any visible thread members in the account, including those outside the filter |
+
+Each keyword comparator requires `keyword` or returns `invalidArguments`.
+
+### Mail search
 
 Search operates on JMAP-visible emails in the requested account. The
 supported search conditions are `from`, `to`, `cc`, `bcc`, `subject`,
 `body`, `text`, `hasAttachment`, and `hasKeyword`, alongside the
-inventory conditions above. Recipient search sends an OR over `to`,
-`cc`, and `bcc`. An object's condition keys are ANDed. Operators may
-nest: `AND` requires every child to match, `OR` requires any child to
-match, and `NOT` requires that no child match. An empty condition object
+inventory conditions above. For recipient search, send an OR over `to`,
+`cc`, and `bcc`. All keys in a condition must match. For nested
+filters use an object containing just `operator` and `conditions`, for
+example `{"operator":"OR","conditions":[{"to":"ada"},{"cc":"ada"}]}`.
+`AND` requires all children to match, `OR` requires any and `NOT`
+requires none. An empty condition object
 matches every email. Missing or null `filter` is unfiltered. Malformed
 objects and wrong value types return `invalidArguments`. Unimplemented
 condition keys return `unsupportedFilter`, including inside a branch
@@ -301,15 +361,13 @@ search. `hasAttachment` matches the Email property, and `hasKeyword`
 and the keyword sort comparators compare keyword names ASCII
 case-insensitively.
 
-Both search modes page by `position` and `limit`, request
-`calculateTotal: true`, and pin `queryState` across continuations. Thread
-search sets `collapseThreads: true`: after filtering and sorting, the
+With `collapseThreads: true`, after filtering and sorting, the
 first matching Email id represents each thread. The resulting list
 determines totals, positions and anchors. Anchoring on a collapsed-away
 id returns `anchorNotFound`. A missing or null `collapseThreads`
 defaults to false.
 
-The session advertises no Cyrus attachment-name capability. `attachmentName` and `inThread` return `unsupportedFilter`.
+`attachmentName` and `inThread` return `unsupportedFilter`.
 
 Set `[jmap] stalwart_jmap = true` in a fixture to advertise `urn:stalwart:jmap`
 in the session's top-level capabilities. A query using `sentBefore` or
@@ -318,465 +376,294 @@ Without it those conditions return `unsupportedFilter`. Requesting the
 capability on a session where it is disabled returns an HTTP 400
 `unknownCapability` problem before any calls run. Both filters take
 `UTCDate` bounds. The mock floors each bound and the message's `sentAt` to
-the containing Unix second. Equality matches neither condition. Standard `after` and `before` still compare `receivedAt`.
+the containing Unix second. Equality matches neither condition.
+Standard `after` and `before` still compare `receivedAt`.
 
-## `Mailbox/query` shape
+### Mailbox/query
 
-- Account-scoped; unknown account -> `accountNotFound`.
-- `FilterCondition` keys `parentId` (string or null = top level),
-  `name` (case-insensitive substring), `role` (string or null = no
-  role), `hasAnyRole`, `isSubscribed`, AND-ed within a condition;
-  `FilterOperator` `AND` / `OR` / `NOT` nest arbitrarily. A missing or
-  null filter matches every mailbox. Malformed operators and wrong
-  value types for known conditions return `invalidArguments`. Unknown
-  condition keys return `unsupportedFilter`. Every branch of a valid
-  operator is parsed before matching, including branches that would
-  short-circuit during evaluation.
-- Comparators `sortOrder` (absent sortOrder sorts as 0, matching what
-  `Mailbox/get` emits), `name` (uses the common text collations, with
-  a raw-byte tiebreak for the default), and `parentId` (opaque id).
-  The final tiebreak is `id`.
-- `sortAsTree` (depth-first, parent before children, siblings in
-  comparator order; a mailbox whose parent is outside the account is a
-  root) and `filterAsTree` (a mailbox is dropped when any ancestor
-  fails the filter) are both implemented.
-- `position` (negative counts back from the end, clamped at 0),
-  `anchor` + `anchorOffset` (unknown anchor -> `anchorNotFound`),
-  `limit` (absent = all; capped at 256 with the capped `limit` echoed),
-  `calculateTotal`.
-- Response: `accountId`, `queryState` (the account's state token),
-  `canCalculateChanges: false`, `position` (resolved start), `ids`,
-  `total` only when asked.
-- `Mailbox/queryChanges` and `Email/queryChanges` always answer
-  `cannotCalculateChanges` (no query history is kept, and both `/query`
-  responses say `canCalculateChanges: false`).
+Filter by `parentId` (null for roots), `name` (case-insensitive
+substring), `role` (null for no role), `hasAnyRole` and `isSubscribed`.
+All keys in a condition must match. Nested AND, OR and NOT operators
+work as in mail search, including validation of every branch.
 
-## Identities
+Sort by `sortOrder` (default value 0), `name` (text collations, with
+a raw-byte tiebreak for the default) or `parentId` (opaque id).
+The final tiebreak and default order are ascending id. By default
+all matching ids are returned. An explicit `limit` caps at 256.
 
-`Identity/get`, `Identity/changes`, `Identity/set` (RFC 8621 §6),
-served by `src/jmap_identity.rs`. They ride
-`urn:ietf:params:jmap:submission`, which every account advertises.
-`Identity/get` lists the request account's identities or fetches by id.
-`Identity/set` accepts updates to `name`, `textSignature`,
-`htmlSignature` and `replyTo`, and returns successful ids in `updated`.
+- `sortAsTree: true` visits parents before children, depth first,
+  sorting siblings by the supplied comparators.
+- `filterAsTree: true` drops a mailbox if any ancestor fails the filter.
 
-Mock contract:
+## Thread/get
 
-- Identities are the fixture's sending identities (`[[send_as]]`,
-  `docs/fixture-format.md`), the same rows Gmail `sendAs`
-  serves. Every account has at least its own address as a row (the
-  loader requires the account name to be a concrete mailbox), so every
-  account holds one concrete primary identity. Several rows
-  may spell one mailbox (`sales@x`, `"sales"@x`): personas of one
-  address, the ambiguity a client's default-identity choice has to
-  refuse.
-- Every property is returned unless `properties` narrows it (`id`
-  always). `name` / `textSignature` / `htmlSignature` default to `""`,
-  `replyTo` is `null` when unset, `bcc` is always `null`,
-  `mayDelete` is always `false`. `state` is the account's token.
-- Lookups are scoped to `accountId`: another account's identity id is
-  `notFound` to get and to set.
-- `Identity/get` answers a repeated id once.
-- `Identity/set`: every `create` and a `destroy` of an existing
-  identity are per-item `forbidden` (rows are fixed by the fixture); a
-  `destroy` or `update` of an id not in the account is `notFound`. A
-  wrongly-typed `create` / `update` / `destroy` / `ifInState` is a
-  method-level `invalidArguments`. `update` patches only top-level
-  properties (a pointer inside one is `invalidPatch`); `id` / `email` /
-  `mayDelete` may be echoed unchanged but a changed value is
-  `invalidProperties`, as is a `null` string property or an unknown
-  property. A non-null `bcc` is `forbidden` (no slot to store it). A
-  real change advances the account state; an update that changes
-  nothing is still reported in `updated` but leaves
-  `oldState == newState`. An empty string and an absent value are one
-  state.
-- The session limits and `maxChanges` apply here as on every other
-  method (see "Advertised limits"): an account with more identities
-  than `maxObjectsInGet` answers a listing without `ids` with
-  `requestTooLarge`, never a truncated list, while a by-id read still
-  works.
-- `Identity/changes` reports only `updated` (rows are never created or
-  destroyed at runtime); unknown / evicted `sinceState` is
-  `cannotCalculateChanges`.
-- `EmailSubmission/set` requires an `identityId` (RFC 8621 §7) and
-  resolves it against these rows for the request's account: an
-  omitted, unknown, cross-account, `null` or non-string value is a
-  per-item `invalidProperties` naming `identityId`, refused before any
-  `onSuccess*` action can file or destroy the email. A `#creationId`
-  value resolves through the request's creation ids first (RFC 8620
-  §5.3), and the row stores the resolved id.
-- The submission is also checked against that identity's address
-  (RFC 8621 §7.5 / §9.6), after `identityId` and before any
-  `onSuccess*` action:
-  - every From mailbox of the message - every From field and every
-    mailbox in it, read from the ASSEMBLED header block, so a raw
-    message is judged by the bytes it sends - must be one the identity
-    may send as, else `forbiddenFrom`. A message with no From fails.
-    `Sender` is not consulted: From names the author, which is what the
-    identity has to cover. The client's foreign on-behalf-of send keeps the
-    caller's From while naming the foreign identity, so a From that is
-    not the foreign identity's address is refused here, as a real
-    server enforcing the rule would.
-  - an explicit `envelope.mailFrom.email` must be one the identity may
-    send as, else `forbiddenMailFrom`; the empty reverse-path is
-    allowed. An omitted or `null` envelope is derived by the
-    server (see "Submissions"), which refuses only a derived recipient
-    the explicit rule below would refuse (`invalidRecipients`). A malformed envelope - not
-    an object, an Address without a single-line string `email`, an
-    `email` holding `<` or `>` that is not a mailbox (a bracketed
-    SMTP path; `"a>b"@x` is fine, `"a>b"@[x]` is not: `[x]` is no
-    RFC 5321 address literal), `parameters` not an object of
-    string-or-null values, `rcptTo` not an array - is
-    `invalidProperties` naming `envelope`. No other envelope address
-    syntax is enforced.
-  - Addresses are parsed by the one RFC 5321 `Mailbox` grammar
-    (`src/addr_spec.rs`, shared with the SMTP listener and the fixture
-    loader) and judged by the one identity rule
-    (`src/sending_identity.rs`, shared with the `[[send_as]]` loader):
-    they compare as mailboxes, the domain ASCII case-insensitively, the
-    local part exactly once a quoted-string is unquoted, so an identity
-    `alias@x` covers a From `"alias"@x` (RFC 5322 §3.4.1). A string
-    that is not a mailbox covers and is covered by nothing. An
-    identity address with the BARE local part `*` is a wildcard
-    `*@domain` (RFC 8621 §6) permitting any address at that domain; a
-    quoted `"*"@domain` is the literal mailbox named `*`.
-  - The grammar is RFC 5321's, address literals checked strictly
-    (IPv4, RFC 5321 IPv6, tagged), not RFC 5322's looser header
-    `domain-literal`: a From `a@[x]` is no mailbox, so no identity
-    covers it and the submission is `forbiddenFrom`, even when the
-    client's own address parser accepts it.
-  - The From is read from the raw header with `mail-parser`, which
-    keeps a quoted local part as written. Known limit of mail-parser
-    1.0.6: in the angle-addr form `Name <"a>b"@x>` it ends the address
-    at the first `>` inside the quotes, so such a From comes back broken
-    and is refused `forbiddenFrom`; the bare `"a>b"@x` form is read
-    whole. `tests/submission.rs` pins both so a fixed parser shows up.
+Omit `ids` or send null to list all threads in the request account.
+A string array selects threads by id. Unknown ids go in `notFound`.
+Each thread has an `id` and visible `emailIds` in ascending `receivedAt`
+order, with ties broken by id. The response carries the account state.
 
-## Submissions
+Fixture messages keep their authored `thread_id`, defaulting to
+the email id. For [server-created replies](../fixture-format.md),
+the server looks up `inReplyTo` ids and then `references` in reverse
+order in the same account. It joins the first matching parent with
+an equivalent subject. Comparison ignores case, whitespace, leading
+`[list]` tags and `Re:`, `Fwd:`, `Fw:`, `Aw:`, `Sv:` and `Vs:` prefixes.
+Without a match the email starts its own thread.
 
-`EmailSubmission/get` and `EmailSubmission/set` (RFC 8621 §7), served
-by `src/jmap_submission.rs`. Cancellation and replacement creation are
-separate writes. A caller can guard either with `ifInState`.
+`Thread/changes` tracks changes to visible thread membership. A
+thread whose visible membership appeared in the window is `created`,
+one that emptied (its last visible email destroyed or hidden) is
+`destroyed`, and one that kept a visible member while that membership
+changed is `updated`. A member's keyword change leaves the Thread -
+which is only its `emailIds` - unreported.
 
-`EmailSubmission/query` can check for pending or final submissions of
-an email using `emailIds` and `undoStatus` filters. The query walks the account's
-submission ledger in creation order by default. Filters accept nested
-`AND`, `OR` and `NOT` (`NOT` matches when none of its children match).
-Conditions accept `identityIds`, `emailIds`, `threadIds`, `undoStatus`,
-`after` and `before`. All keys in a condition must match, and an empty
-condition matches every row. `after` is inclusive and `before` is
-exclusive, both comparing UTCDate bounds to the stored `sendAt` at full
-precision. Every branch is validated before evaluation. Malformed
-filters return `invalidArguments` and unsupported condition keys return
-`unsupportedFilter`. The query sorts by `emailId`, `threadId` and
-`sentAt` in comparator order, retaining ledger order for ties. The
-`sentAt` comparator uses the row's `sendAt` instant, including scheduled
-holds. Anchors resolve against the filtered, sorted result set. Its query
-state is the submission revision and `canCalculateChanges` is false.
+## IMAP `\Deleted` is invisible to JMAP
 
-Mock contract:
+The fixture keyword `$deleted` (case-insensitive) represents IMAP
+`\Deleted`. As long as that flag is present, JMAP hides the email.
 
-- Every created submission is a row of its account, kept in the fixture
-  image (so `POST /test/fixture/reset` empties it). Ids are
-  `submission-<n>`, minted per account and never reissued within a
-  fixture lifetime; one email can be submitted more than once.
-- The EmailSubmission state is its own per-account token
-  (`<seed>.sub<n>`), moved by exactly the `/set` calls that change a row.
-  It is the `state` of `/get` and the `oldState` / `newState` of `/set`;
-  a stale `ifInState` is a method-level `stateMismatch` that changes
-  nothing. The implicit `Email/set` carries the Email state pair.
-- A row holds `id`, `identityId` (always present: the create requires
-  it), `emailId`, `threadId`, `envelope` (with every parameter as
-  given), `sendAt` and `undoStatus`. `deliveryStatus` is `null` and
-  `dsnBlobIds` / `mdnBlobIds` are empty: no delivery is simulated.
-- An omitted or `null` envelope is derived from the assembled header
-  block (RFC 8621 §7). MAIL FROM: the first address of the LAST Sender
-  field when there is one, else of the last From field, kept as spelled
-  when the identity permits it, else the identity's email. A wildcard
-  identity's email is a pattern, not a mailbox, so there the fallback is
-  the first address of the last From field, else the first From mailbox
-  (all covered, the From check having passed). More than one such field
-  or address is accepted, not refused (the RFC's SHOULD; Stalwart does
-  not refuse either). A present field with no address gives no
-  candidate. A derived MAIL FROM is never refused. RCPT TO is every To,
-  Cc and Bcc mailbox in header order, deduplicated by mailbox (domain
-  case-insensitively, unquoted local part exactly, so `Sales@x` and
-  `sales@x` both stay; a string that is no mailbox by exact spelling),
-  first spelling kept. A derived recipient must pass the explicit
-  envelope's address rule (single line, `<` or `>` only inside a
-  mailbox), so a stored envelope can always be replayed as an explicit
-  one. A failing recipient refuses the create
-  with `invalidRecipients`, the SetError's `invalidRecipients` array
-  listing every failing address (RFC 8621 §7.5). An envelope with no
-  recipients is `noRecipients`.
-- FUTURERELEASE (RFC 4865) on MAIL FROM, keyword case-insensitive:
-  `holduntil` must be an RFC 3339 instant, `holdfor` whole seconds no
-  larger than the advertised `maxDelayedSend`, never both, and neither
-  given twice under two spellings; anything else is
-  `invalidProperties` naming `envelope`. A hold (or a non-zero
-  `holdfor`) makes the submission `pending`, else it is `final`. There
-  is no clock: a pending row stays pending until canceled or destroyed,
-  even past its release time. `sendAt` is the `holduntil` instant (at
-  the precision given), else the email's `receivedAt` plus any
-  `holdfor`.
-- `update` may patch only `undoStatus`, and only to the string
-  `canceled` (a `null` or other value is `invalidProperties`):
-  `pending` becomes `canceled`, `canceled` is an unchanged success,
-  `final` is `cannotUnsend`. Any other property is `invalidProperties`
-  naming it; an unknown id is `notFound`. `destroy` removes a row (an
-  unknown id is `notFound`) and touches no email.
-- Every create, update and destroy is judged against the fixture as it
-  stood when the call began; the `onSuccessUpdateEmail` /
-  `onSuccessDestroyEmail` implicit `Email/set` then runs once, keyed by
-  `#<creationId>` for a create or the submission id for an update or
-  destroy. So an `onSuccessDestroyEmail` on one create cannot remove the
-  email another create of the same call still has to validate. The
-  implicit `Email/set` acts only on the request account's JMAP-visible
-  emails and gives each email ONE outcome: a destroy wins over patches;
-  otherwise every patch aimed at it applies in key order, all or none
-  (`notUpdated` with the first refusal). A target gone missing is
-  `notFound` in `notUpdated` / `notDestroyed`. RFC 8621 §7.5 fires those
-  actions when the submission operation succeeds, so a held send is
-  filed in Sent at create time, and a cancel does not undo that.
-- The `created` entry is `{ id, threadId, sendAt, undoStatus }`.
-- `EmailSubmission/changes` stays `unknownMethod`; no flow issues it.
+- `Email/get`, updates and destroys report `notFound`.
+  `Email/query`, `Thread/get` and mailbox counts leave it out.
+  Downloads that depended on this email alone give 404.
+- Submitting the email gives `invalidProperties` on `emailId`.
+- IMAP `STORE +FLAGS (\Deleted)` appears as a destroy in
+  `Email/changes`. Removing the flag appears as a create. Only the
+  two ends of the requested window matter.
+- Creating, importing or patching an email to add `$deleted` gives
+  `invalidProperties` on `keywords`, including in a submission success
+  action. A fixture `email_update` step can stage this flag.
+- A hidden member still blocks mailbox deletion.
 
-## Unsupported methods
+## State and changes
 
-The methods below return `unknownMethod`.
+Keep a cursor per account and type. A get with `ids: []` returns the
+current state. Email, Thread, Mailbox, Calendar, CalendarEvent, ContactCard
+and Identity share one account data token. Each change to that account
+advances the token from the fixture seed to `<seed>.<n>`. Changes in
+another account do not move it. Two accounts can show the same token.
+[Submissions](#submissions) have a separate revision.
 
-| Method | Feature |
+Try this sequence with `fixtures/jmap-incremental.toml`.
+
+1. Read `Email/get` for `account-1` and save `state` (`inc-0`).
+2. Send `POST /test/fixture/step` with JSON `{"expect":"new"}`.
+3. Call `Email/changes` with `{"accountId":"account-1","sinceState":"inc-0"}`.
+   Expect `created: ["email-003"]` and `newState: "inc-0.1"`.
+   `Mailbox/changes` from the same starting token reports the Inbox
+   count changes.
+4. Fetch created and updated records and remove destroyed ids. Use
+   `newState` as the next `sinceState` for that type. Repeat immediately
+   while `hasMoreChanges` is true.
+
+Each changes response includes `accountId`, `oldState`, `newState`,
+`hasMoreChanges`, `created`, `updated` and `destroyed`. At the current
+state the lists are empty and `hasMoreChanges` is false. An unrelated
+change can advance the token with no ids for this type. A missing
+`sinceState` gives `invalidArguments`. History covers 256 transitions
+per account. Unknown or evicted states give `cannotCalculateChanges`.
+Refresh the inventory when the cursor is lost. Fixture reset rewinds
+the history.
+
+For each touched id compare visibility at the two ends of the window.
+
+| At start | At end | Result |
+|---|---|---|
+| Absent | Present | Created |
+| Present | Present | Updated, including a destroy and re-create under the same id |
+| Present | Absent | Destroyed |
+| Absent | Absent | Omitted |
+
+A mailbox also counts as updated if any of its four counts moved.
+For example, a `$seen` change can affect other mailboxes in the same
+thread. A `$flagged` change alone leaves counts alone.
+`Mailbox/changes` includes `updatedProperties` with `totalEmails`,
+`unreadEmails`, `totalThreads` and `unreadThreads` when every surviving
+update on this page is count-only. Otherwise it is null, including
+when there are no updates.
+
+### Paging changes
+
+Omit `maxChanges` or send null for one uncapped page. A supplied
+limit must be a positive integer or the method gives `invalidArguments`.
+The server returns the longest sequence of whole transitions whose
+net total of created, updated and destroyed ids fits the limit.
+A large first change can still fit after later changes cancel it out.
+
+A page cannot report an id destroyed if it reappears at any later
+known boundary in the window. If no boundary fits both rules, expect
+`cannotCalculateChanges`. Retry with a larger cap or omit it. Each
+call uses the history available then. An id reused after the first
+page has already been served can still appear as a new creation later.
+
+## WebSocket push
+
+Connect to the advertised `ws://.../jmap/ws` with subprotocol `jmap`.
+The handshake selects the bearer's account once, falling back to the
+fixture primary even with enforcement on. Push starts immediately.
+The server ignores client requests, including `WebSocketPushEnable`.
+Use HTTP for method calls. The advertised `eventSourceUrl` returns 404.
+
+A data change produces a text frame for the affected account. For
+example, the first step of `fixtures/jmap-incremental.toml` produces this frame.
+
+```json
+{
+  "@type": "StateChange",
+  "changed": {
+    "account-1": {
+      "Email": "inc-0.1", "Mailbox": "inc-0.1",
+      "Thread": "inc-0.1", "EmailDelivery": "inc-0.1"
+    }
+  }
+}
+```
+
+These four names appear together even if only one type changed.
+`CalendarEvent` and `ContactCard` appear for accounts with calendars
+and contact folders respectively. Hiding events by removing the last
+calendar also signals `CalendarEvent`. Frames contain no `sessionState`.
+Use [changes](#state-and-changes) to find affected ids.
+
+`GET /test/push/jmap` lists frames across accounts even without
+connected sockets. `POST /test/fixture/reset` clears this history
+and keeps live WebSocket registrations.
+
+## Uploads and import
+
+1. POST raw bytes to `/jmap/upload/{accountId}` with a Content-Type
+   (default `application/octet-stream`). HTTP 201 returns
+   `{accountId, blobId, type, size}`. An unknown account gives 404.
+2. Use the blob as an attachment on `Email/set`, or upload a complete
+   RFC 822 message and use `Email/import` in the same account.
+   Upload alone creates no email and makes no blob downloadable.
+
+For example, replace `UPLOAD_ID` with the returned id in this method call
+for `fixtures/jmap-small.toml`.
+
+```json
+["Email/import", {
+  "accountId": "account-1",
+  "emails": {
+    "incoming": {
+      "blobId": "UPLOAD_ID",
+      "mailboxIds": {"mbx-inbox": true},
+      "keywords": {"$seen": true}
+    }
+  }
+}, "import"]
+```
+
+`Email/import` requires an `emails` object keyed by creation id.
+Omitting it, sending null or using another type gives `invalidArguments`.
+Use `{}` for an empty import. An optional `ifInState` must be a string
+or null. A wrong type gives `invalidArguments` and a stale string gives
+`stateMismatch`. Either error prevents the entire import.
+
+Each item needs a `blobId` and at least one mailbox in `mailboxIds`.
+You can also set `keywords` and `receivedAt`. Other fields give
+`invalidProperties` for that item. To change the subject or body,
+edit the message before uploading it.
+
+A missing or foreign upload gives `blobNotFound` for that item.
+An optional `receivedAt` must be a UTCDate
+and defaults to the fixture delivery anchor. A valid Date header sets
+`sentAt`, otherwise it equals `receivedAt`. Import reads address lists
+including Cc, Bcc and Reply-To.
+Both import and `Email/set` return `id`, `blobId`, `threadId` and `size`
+in each created entry. Import preserves the uploaded bytes and blob id.
+
+### Downloads
+
+Use the session template
+`GET /jmap/download/{accountId}/{blobId}/{name}?accept={type}`.
+Use the returned blob ids rather than constructing them. The server
+ignores the requested filename and accept parameter.
+
+| Blob | Response |
 |---|---|
-| `VacationResponse/get`, `/set` | settings; gated on `urn:ietf:params:jmap:vacationresponse`, not advertised |
-| `Quota/get` | settings; gated on `urn:ietf:params:jmap:quota`, not advertised |
-| `SieveScript/query`, `/get`, `/set`, `/validate` | server-side filters |
-| `Email/copy`, `Email/parse`, `SearchSnippet/get`, `Blob/copy`, `Blob/get`, `Blob/lookup`, `Principal/getAvailability`, `CalendarEvent/parse`, `ContactCard/parse`, `Core/echo`, `AddressBook/set`, `Calendar/set`, `ShareNotification/*`, `EmailSubmission/changes`, `Principal/set` / `/changes` / `/query` | no sync path |
+| Message | `message/rfc822` with `Content-Disposition: attachment`. `Email/get.size` counts these bytes, as does IMAP `RFC822.SIZE` |
+| Body part | Plain text or HTML with the part's media type |
+| Attachment | Stored media type and disposition with the stored UTF-8 filename in `filename*` |
 
-`*/queryChanges` is `cannotCalculateChanges` for Mailbox and Email and
-`unknownMethod` for the rest.
+Only blobs on JMAP-visible emails in the path account resolve.
+Other ids give HTTP 404 with `urn:ietf:params:jmap:error:notFound`.
 
-The WebSocket upgrade negotiates the `jmap` subprotocol.
+## Mail writes
 
-## State tokens
+For `Email/set` and `Mailbox/set`, check `oldState`,
+`newState`, `created`, `updated`, `destroyed` and per-item failures
+in `notCreated`, `notUpdated` and `notDestroyed`. A failed item does
+not prevent successful siblings from applying.
 
-A bare `Mailbox/get` or an `Email/get` with `ids: []` returns the
-request account's current data `state`. Use that token as `sinceState`
-on the corresponding `/changes` method.
+### Set arguments
 
-## `Mailbox/changes` and `Email/changes`
+All `/set` methods accept the following optional arguments. You can
+omit any of them or send null.
 
-Wired against the real per-state change log
-(`Fixture::change_log`). The seed state is set at fixture-load
-time; each successful `Email/set` / `Mailbox/set` envelope appends
-a transition and bumps `Fixture::state` to `<seed>.<n>` (counter
-monotonic). Semantics:
+| Argument | Value |
+|---|---|
+| `create` | Object keyed by creation id |
+| `update` | Object keyed by record id, with a patch for each id |
+| `destroy` | Array of string ids |
+| `ifInState` | State token string from a previous read |
 
-- `sinceState == fixture.state` -> empty delta. `newState` echoes
-  back, `hasMoreChanges = false`, `created/updated/destroyed = []`.
-  `Mailbox/changes` always carries `updatedProperties` (RFC 8621
-  §2.2, below); `Email/changes` is the plain RFC 8620 §5.2 method
-  (RFC 8621 §4.3) and carries none.
-- `sinceState` matches any retained transition's `from_state`, or
-  the seed while the ring has evicted nothing -> walk forward and net
-  each touched id by whether the record existed at the window's two
-  ends (`Transition::presence`, derived by the change log, not by the
-  writer): both = updated, end only = created, start only =
-  destroyed, neither = omitted. That is the RFC 8620 §5.2 result
-  (created+destroyed cancels, created+updated is created, updated+
-  destroyed is destroyed) and also covers a REISSUED id: destroyed and
-  re-created under the same id (a change script, a CalDAV PUT after DELETE, or both inside
-  one step) is an update, because the client's copy is stale, not
-  gone. Lists keep first-touch order so the byte-stable invariant
-  holds. `Email/changes` reaches the same
-  result through each email's JMAP visibility at both ends of the
-  window, which also turns a message hidden or revealed by IMAP
-  `\Deleted` into a destroy or a create (see "IMAP `\Deleted` is
-  invisible to JMAP").
-- A change that only moves a mailbox's counts is a Mailbox update.
-  Mailbox counts are Mailbox properties (RFC 8621 §2.1), so a keyword
-  or `\Deleted` toggled on a member, a move, a thread join or a Trash
-  role change all report every mailbox whose four counts moved. The
-  change log derives this instead of trusting producers: it keeps the
-  counts each mailbox last served (`Observed::counts`) and, after
-  every transition that touches mail, recomputes them for the touched
-  accounts with the same function `Mailbox/get` serves
-  (`Fixture::jmap_mailbox_counts`), recording the movers in
-  `Transition::mailbox_counts_moved`. A mailbox that moved no count is
-  not reported (a `$flagged` toggle reports nothing).
-- `updatedProperties` is the four count names (`totalEmails`,
-  `unreadEmails`, `totalThreads`, `unreadThreads`) when every surviving
-  update in the window came only from a count move, and `null`
-  otherwise: a window that also renamed, re-parented or re-roled any
-  of those mailboxes, destroyed and re-created one under the same id,
-  or that has no updates at all.
-- `sinceState` is unknown (older than seed, or evicted from the
-  bounded ring at `ChangeLog::MAX_TRANSITIONS`, the seed included
-  once anything has been evicted, since a walk from it would omit the
-  dropped changes) -> `cannotCalculateChanges`. The client falls back to a fresh
-  `Email/query` + `Email/get` round.
-- `maxChanges` pages the walk (below).
-
-## `/changes` paging (`maxChanges`)
-
-Every JMAP `/changes` method (Email, Thread, Mailbox, Calendar,
-CalendarEvent, ContactCard, Identity) is one handler over
-`Fixture::jmap_changes` (`src/fixture/jmap_changes.rs`), so the rule
-below holds for all seven.
-
-- `maxChanges` absent or `null`: no cap, one page to the current
-  state. Zero, negative or non-integer: `invalidArguments`.
-- Capped: the page is the LONGEST prefix of the window, ending at a
-  retained transition's `to_state`, whose net `created` + `updated` +
-  `destroyed` fits the cap and which reports no id destroyed that is
-  present at any later boundary of the window. `newState` is that
-  `to_state` (a valid `sinceState` for the next call) and
-  `hasMoreChanges` is `true` when the page stops short of the current
-  state. The second condition is RFC 8620 §5.2's ban on reporting a
-  record created after a response deemed it destroyed: without it a
-  reissued id pages as destroyed, then created. Checking only the net
-  delta of the rest of the window is not enough; a later page can
-  expose a transient reappearance the rest nets away.
-- Longest, not first: net counts are not monotonic (create then
-  destroy nets to nothing), so an oversized first transition does not
-  by itself refuse the call.
-- No boundary satisfies both -> `cannotCalculateChanges` (§5.2 requires
-  it when no intermediate state can be calculated).
-- Safety is judged against the log as it stands when the page is
-  served. A reissue landing between two pages can still read as
-  destroyed then created - exactly as it does across two unpaged polls.
-- `Mailbox/changes` `updatedProperties` is computed over the page's
-  transitions only.
-- `Thread/changes` at an intermediate boundary takes each member's
-  visibility at that boundary from the change log (its first later
-  record's `before`), not from the live fixture.
-- `*/queryChanges` is a separate contract (`tooManyChanges`) and does
-  not page; `Mailbox/queryChanges` and `Email/queryChanges` are always
-  `cannotCalculateChanges`.
-
-`Email/set`, `Mailbox/set`, `CalendarEvent/set`, and `ContactCard/set`
-accept an omitted or null `destroy` or an array of string ids. Other
-values, including arrays with non-string members, produce a method-level
-`invalidArguments` before any create, update, or destroy in the call
-is applied.
-
-## Advertised limits
-
-The core capability uses the constants in `src/jmap_limits.rs` for
-the HTTP and method limits.
-
-- More than `maxCallsInRequest` method calls: request-level HTTP 400,
-  `application/problem+json`, `type`
-  `urn:ietf:params:jmap:error:limit`, `limit: "maxCallsInRequest"`
-  (RFC 8620 §3.6.1). No call runs and none is logged. Implicit
-  responses (`EmailSubmission/set`'s `Email/set`) are not calls.
-- A `/get` with an explicit `ids` array longer than `maxObjectsInGet`:
-  `requestTooLarge` before the handler runs. With `ids` null or absent,
-  `requestTooLarge` when the full result would exceed it (§5.1); never
-  a truncated list.
-- A `/set` (Email, Mailbox, CalendarEvent, ContactCard, Identity,
-  EmailSubmission) whose `create` + `update` + `destroy` entries
-  together exceed `maxObjectsInSet`: `requestTooLarge`, nothing
-  applied. `EmailSubmission/set` counts its own maps, not the implicit
-  `Email/set` its `onSuccess*` arguments cause. `Email/import` is not
-  capped: it is not a `/set`, and RFC 8621 §4.8 lists no
-  `requestTooLarge`.
-- The argument checks (explicit ids, `/set` counts, `maxChanges`) run
-  before a Lua `on("jmap", ...)` override, so a script cannot mask
-  them; the `ids: null` check needs the handler's result, so a
-  scripted override, which replaces the response whole, wins over it.
-- `POST /jmap/api` accepts bodies through `maxSizeRequest`
-  (10,000,000 bytes). A JSON request above the cap receives HTTP 400
-  with an `application/problem+json` JMAP limit problem naming
-  `maxSizeRequest`. The upload endpoint accepts bodies through
-  `maxSizeUpload` (50,000,000 bytes) and returns HTTP 413 above it.
-- The API and upload endpoints each admit four concurrent requests
-  across all accounts, using independent pools. A slot covers body
-  extraction and handler execution. An excess request receives HTTP
-  429 with an `application/problem+json` JMAP limit problem naming
-  `maxConcurrentRequests` or `maxConcurrentUpload`.
-
-On a fixture with no recorded mutations `sinceState == seed` returns an
-empty delta.
-
-## `Email/set` and `Mailbox/set`
-
-RFC 8621 §4.6 (`Email/set`) and §2.5 (`Mailbox/set`). Create / update /
-destroy maps apply in place to the fixture, bump `state`, and record a
-transition visible to the next `Email/changes` / `Mailbox/changes`.
-
-`ifInState`, when present, is checked against the current state
-before any mutation; mismatch returns `stateMismatch`.
+A wrong argument type gives `invalidArguments`. A stale state token
+gives `stateMismatch`. Both errors reject the entire call before any
+changes. For example, sending `"create":[]` also prevents a valid
+`update` in that call from taking effect.
 
 ### `Email/set` create
 
-Every property a create names is either stored or refused; none is
-dropped (RFC 8620 §5.3). Accepted: `mailboxIds`, `keywords`,
-`receivedAt` (a `UTCDate`; omitted, the deterministic anchor - the
-latest `receivedAt` in the fixture, or a fixed epoch), `sentAt` (a
-`Date`, the `Date` header; omitted, `receivedAt`), `messageId` /
-`inReplyTo` / `references` (bare ids, stored bracketed; a create that
-gives no `messageId`, or an empty one, gets
-`<emailId@saehrimnir.invalid>`, unique among generated ids since email
-ids are never reissued), `from`, `to`, `cc`, `bcc`,
-`replyTo`, `sender`, `subject`, the body properties and
-`header:*` properties.
+A create needs `mailboxIds`. Other supported fields include
+`keywords`, `from`, `to`, `cc`, `bcc`, `replyTo`, `sender`, `subject`,
+body parts and `header:*` properties. Supply `receivedAt` as a UTCDate.
+It defaults to the latest fixture delivery time or a fixed epoch.
+`sentAt` (a Date) defaults to `receivedAt`. Use bare ids in `messageId`,
+`inReplyTo` and `references`. Omitting `messageId` or sending an empty
+list generates `<emailId@saehrimnir.invalid>`.
 
-The body comes either as `bodyStructure` (what the client
-sends: a text/plain and / or text/html leaf, under
-`multipart/alternative` plain-first when both, inside `multipart/mixed`
-with one `blobId` leaf per attachment) or as the flat `textBody` /
-`htmlBody` / `attachments` lists; giving both is `invalidProperties`
-naming the flat one. Each leaf carries exactly one of `partId` (a
-`bodyValues` entry, which must exist) and `blobId`; `type`, `name`,
-`disposition` and `cid` must be single-line strings. The structured
-replacement forms for carried MIME headers are described below. Other
-leaf properties such as `language` and `location` are refused. A multipart node (one with
-`subParts`) carries only `type`, with no parameter, and `subParts`.
+Use either `bodyStructure` or the flat `textBody`, `htmlBody` and
+`attachments` lists. Mixing the forms gives `invalidProperties`.
 
-The Email stores a plain-text and an HTML representation (either or
-both) and every protocol renders them through one MIME tree, so a body
-is stored whole or refused, never flattened. `bodyStructure` must be a
-body core, either one text/plain or text/html leaf or a
-`multipart/alternative` with plain text followed by HTML. A
-`multipart/mixed` starts with that core and then holds its `blobId`
-attachments. For an attachment-only mixed, the first leaf is identified
-by attachment metadata, a non-body media type, or an untyped blob.
-A text/html leaf after the body stays an attachment. Other shapes and
-unrepresentable body metadata are `invalidProperties` naming
-`bodyStructure`. The flat lists
-keep their roles: at most one `textBody` part (`partId`, text/plain),
-at most one `htmlBody` part (`partId`, text/html), and `attachments`
-parts are `blobId`s; anything else is `invalidProperties` naming the
-list. A body leaf stores either its `bodyValues` value or the value from
-a same-type, structured body blob on a JMAP-visible email in the request
-account. The body type can be given by `type` or `header:Content-Type`.
-UTF-8 is the only supported charset. A carried attachment with raw
-`Content-Type`, `Content-Disposition`, and optional `Content-ID`
-must match an existing attachment's headers and blob.
-Every `blobId` attachment leaf
-becomes an attachment (`hasAttachment` true), its bytes resolved from
-this account's `Blob/upload` store, else from an attachment of one of
-its JMAP-visible emails; a `cid` with no disposition is inline. An id
-naming both an upload and a stored attachment with different bytes is
-`invalidProperties` (the download route would serve the stored one).
-Every unresolvable id, including one uploaded to another account, is
-named in one `blobNotFound` (`notFound`) and nothing is created. There
-is no `Blob/copy`, so a cross-account attachment handle cannot be
-reused. `Blob/upload` to an undeclared account is a 404 problem.
+- In the flat form use at most one `textBody` part (text/plain) and
+  one `htmlBody` part (text/html), each with a `partId` and matching
+  `bodyValues` entry. Attachments use `blobId`.
+- In `bodyStructure`, use a plain or HTML leaf or a
+  `multipart/alternative` with plain first and HTML second. To add
+  attachments, wrap the body in `multipart/mixed` followed by the
+  attachment leaves. A later text/html leaf stays an attachment.
+  For attachment-only mixed messages the first leaf must have
+  attachment metadata, a non-body media type or an untyped blob.
+- A multipart node takes `type` without parameters and `subParts`.
+  Each leaf needs exactly one of `partId` or `blobId`. A body leaf
+  in the tree can reuse a matching structured body blob from a
+  visible email in this account. Give its type with `type` or
+  `header:Content-Type`. Only UTF-8 is supported.
+- Leaf `type`, `name`, `disposition` and `cid` must be single-line
+  strings. A `cid` without disposition implies inline. Unsupported
+  metadata such as `language` or `location` gives `invalidProperties`.
+  Reusing raw attachment Content-Type, Content-Disposition and
+  optional Content-ID requires matching headers and blob on an
+  existing attachment.
 
-Any other property, a server-set one (`id`,
-`blobId`, `threadId`, `size`, `preview`, `hasAttachment`) and
-`headers` are `invalidProperties` naming them. A subject, address or
-message id containing a line break is refused, so no value can start
-a header field of its own.
+Attachment blobs resolve against this account's uploads and visible
+attachments. Different bytes under one id give `invalidProperties`.
+Unresolved ids, including foreign uploads, appear in the `notFound`
+list of one `blobNotFound` error. The email is refused.
 
-`header:{name}[:as{Form}][:all]` (the client writes
-`header:Disposition-Notification-To:asAddresses` on a read-receipt
-send):
+Unknown properties, `headers` and server-assigned `id`, `blobId`,
+`threadId`, `size`, `preview` and `hasAttachment` give
+`invalidProperties`. Subjects, addresses and message ids cannot
+contain line breaks.
+
+### Writing headers
+
+Use `header:{name}[:as{Form}][:all]`, for example
+`header:Disposition-Notification-To:asAddresses` to request a read receipt.
 
 - The value is encoded back to header text by its form - `asRaw`
-  verbatim (its leading whitespace and folds kept; a CR or LF other
-  than a CRLF fold is refused), `asText` (RFC 2047 when not ASCII),
+  verbatim (its leading whitespace and folds kept, with CR and LF
+  allowed only in CRLF folds), `asText` (RFC 2047 when not ASCII),
   `asAddresses` / `asGroupedAddresses` (display names quoted),
   `asMessageIds`, `asDate`, `asURLs` - so reading the property back in
   the same form returns what was written. With `:all` the value is an
@@ -796,10 +683,9 @@ send):
 - One header field named by two properties (two forms of one name,
   in any case) is `invalidProperties`.
 
-`sender` has no slot of its own: it is stored as a `Sender` field, and
-`Email/get` reads `sender` back from the header block for every email.
+The `sender` property writes a Sender header.
 
-`Email/set` supported patch shapes
+### Email/set updates
 
 - `keywords` (full replace, `String[Boolean]`) and
   `keywords/<flag>` (`true` to add, `null` or `false` to remove).
@@ -810,867 +696,319 @@ send):
 
 ### `invalidPatch` vs `invalidProperties`
 
-Every JMAP `/set` update (Email, Mailbox, ContactCard, CalendarEvent)
-first runs its PatchObject through `jmap::parse_patch`. Keys are RFC
-6901 pointers: `~1` decodes to `/` and `~0` to `~`, so a client's
+For Email, Mailbox, ContactCard and CalendarEvent patches, escape
+`/` as `~1` and `~` as `~0` in each path segment. For example,
 `keywords/work~1urgent` sets the keyword `work/urgent`.
 
-`invalidPatch` (no `properties` member; the RFC defines none for it) -
-the PatchObject itself is malformed:
+`invalidPatch` indicates a malformed patch and has no `properties`
+list. It applies to non-object patches, empty path segments, invalid
+escapes, overlapping keys such as `keywords` and `keywords/$seen`,
+and missing or scalar parents such as `bogus/x` or `keywords/$seen/x`.
 
-- the patch is not a JSON object;
-- a key has an empty reference token (`keywords/`, `a//b`) or a `~`
-  not followed by `0` / `1`;
-- one key is a prefix of another (`keywords` with `keywords/$seen`);
-- a pointer's parent does not exist or is not a container: below an
-  unknown property (`bogus/x`), below a keyword / mailbox boolean
-  (`keywords/$seen/x`), below a scalar Mailbox property (`name/x`).
+`invalidProperties` indicates a well-formed patch with invalid content.
+Examples include an unknown field, an immutable property such as
+`subject`, a server-set counter such as `totalEmails` or a non-boolean
+keyword value like `"yes"`.
 
-`invalidProperties` (with `properties`) - the patch is well-formed but
-the record it would produce is not: an unknown property (`bogus`), an
-immutable one (`subject`, or a pointer below it like `from/0`, since
-RFC 8621 §4 lets only `keywords` and `mailboxIds` change), a
-server-set Mailbox counter (`totalEmails`), or a wrongly-typed value
-(`keywords/$seen: "yes"`).
+CalendarEvent and ContactCard updates also reject unsupported
+properties with `invalidProperties`. See [calendar writes](jmap-calendar.md)
+and [contact writes](jmap-contacts.md).
 
-The client maps both types to the same request-malformed classification
-and keeps the wire code as evidence, so the split changes no consumer
-behaviour; it exists so the mock answers what a conforming server
-answers.
-
-`Mailbox/set` additionally accepts `shareWith` (RFC 9670 adds it to
-Mailbox as a client-mutable `Id[MailboxRights]|null`) whole or as
-`shareWith/<id>` / `shareWith/<id>/<right>` pointers. The client can emit all three forms. The mock models no share list,
-so the value is type-checked and not stored.
-
-`CalendarEvent/set` keeps accepting unknown top-level keys (JSCalendar
-is extensible); `ContactCard/set` refuses a property the contact model
-cannot store with `invalidProperties` (store or refuse, see the
-contacts section). Both share the structural `invalidPatch` checks.
-
-`keywords` and `mailboxIds` are both RFC 8620 `Set`s, so a member's value MUST be
-`true`: on the full-replace form a key mapped to `false` is NOT a
-member and is dropped, exactly as if it had been omitted. That keeps
-the two forms agreeing on what `false` means. `null` is a removal only
-on the per-member patch form (`mailboxIds/<id>: null`); in a whole map,
-as in any other value that is not a boolean (a string, a number), it is
-`invalidProperties`, in create bodies as well as patches, rather than a
-silently dropped key.
+On create, import or full replacement, supply `keywords` and
+`mailboxIds` as objects. True includes a member and false omits it.
+Any other member value, including null, gives `invalidProperties`.
+Omit `keywords` on create or import for an empty set. Sending null
+instead of an object gives `invalidProperties`. Individual member
+paths accept either null or false to remove a member.
 
 ### `mailboxIds` can never end up empty
 
-RFC 8621 §4.1.1: an Email "MUST belong to one or more Mailboxes at all
-times". JMAP has no All Mail, so a mutation whose result is an empty
-`mailboxIds` has no representable outcome, and the mock refuses it
-with a per-item `SetError`:
+A create, import or patch must leave the email in at least one
+mailbox. An empty or all-false map fails. Removing the last member
+fails too. Move an email in a single patch, for example
+`{"mailboxIds/mbx-inbox":null,"mailboxIds/mbx-archive":true}`.
+The server checks membership after applying the entire patch.
+
+Failures leave that email unchanged. Look for `invalidProperties` in
+`notCreated` or `notUpdated`. This is the relevant part of the response
+for a failed update.
 
 ```json
-"notUpdated": { "email-001": {
+{"notUpdated": {"email-001": {
   "type": "invalidProperties",
-  "description": "mailboxIds must name at least one mailbox: ...",
   "properties": ["mailboxIds"]
-}}
+}}}
 ```
 
-Every `invalidProperties` SetError the mock emits across the JMAP
-`/set` surfaces carries the RFC 8620 §5.3 `properties` array naming
-the offending property (for a wrongly-typed per-member value, the patch
-path itself, e.g. `keywords/$seen`). The key is omitted, not `[]`, when
-the whole object rather than one field is at fault (a create body that
-is not a JSON object; a patch that is not one is `invalidPatch`).
+The `properties` list names the offending field or path, for example
+`keywords/$seen` for a bad member value. It can be absent when the
+whole object is invalid. The same membership check applies to
+[submission success actions](#submission-success-actions).
 
-The same refusal reaches `EmailSubmission/set`'s
-`onSuccessUpdateEmail`. Per RFC 8621 §7.5 that argument is an implicit
-`Email/set`, and the mock returns its response directly after the
-`EmailSubmission/set` response under the same callId whenever
-`onSuccessUpdateEmail` or `onSuccessDestroyEmail` is non-null.
-Omission and `null` are accepted for both. A non-null
-`onSuccessUpdateEmail` must be an object, and a non-null
-`onSuccessDestroyEmail` must be an array containing only strings.
-An invalid argument shape returns method-level `invalidArguments`
-before any mutation. A non-object patch inside a valid update map
-is reported as `invalidPatch` for the affected email. A rejected
-patch leaves the submission in `created` (it did succeed) and
-puts the email id in the implicit `Email/set`'s `notUpdated`; a
-destroyed email shows in its `destroyed`. The mock also logs the
-rejection, and any `onSuccess*` key naming no create in the call, to
-stderr.
+### Mailbox/set
 
-This covers every shape that reaches the empty set:
+Create requires a string `name`. Update it to rename the mailbox.
+Both operations also support these properties.
 
-- full replace with `{}` or with an all-`false` map;
-- `mailboxIds/<id>` set to `null` or `false` where `<id>` is the last
-  remaining membership;
-- `Email/set` create and `Email/import` with an empty / all-`false`
-  `mailboxIds` (RFC 8621 §4.6 requires the new Email to name a
-  Mailbox); those land in `notCreated`.
+| Property | Value | Default on create |
+|---|---|---|
+| `parentId` | Mailbox id or null for a top-level mailbox | null |
+| `role` | A [mailbox role](#mailboxget) or null | null |
+| `sortOrder` | Integer from 0 through 9007199254740991. On update, null resets it to 0 | 0 |
+| `isSubscribed` | Boolean | true |
 
-The check runs once after the whole patch is folded in, so it is
-order-insensitive: a patch that drops one mailbox and adds another
-nets out non-empty and applies. A refusal is per item and total - no
-partial mutation, no state bump, no transition appended, so the next
-`Email/changes` shows nothing for that id and any sibling update in
-the same envelope still applies.
+Wrong types, unknown fields and server-set fields such as `totalEmails`
+give `invalidProperties` for that mailbox. **Omit `shareWith`**, even
+when clearing other properties. The mock does not support JMAP mailbox
+sharing. Sending `shareWith` (including null), `shareWith/<id>` or
+`shareWith/<id>/<right>` gives `invalidProperties` and rejects the
+whole item, including any rename in the same patch.
 
-Contrast with the other protocols, which genuinely disagree here:
+- `mailboxHasEmail` blocks deletion while any member remains. This
+  includes messages hidden by IMAP `\Deleted`, so a mailbox reporting
+  zero messages can still require expunging first.
+- `mailboxHasChild` blocks deletion if any child survives. Deleting
+  both in the same call works when the child can be removed. The
+  response lists children before parents.
+- A non-null `parentId` must name another mailbox in the account. A
+  call may swap parent and child if the final tree has no cycle.
+  Parent changes that would leave a cycle get `invalidProperties`
+  naming `parentId`.
+- The final tree must have unique sibling names, roles and protocol
+  paths. A name freed in the same call can be reused. If the final
+  tree conflicts, operations are judged in order against the results
+  of earlier accepted operations. Conflicting items get
+  `invalidProperties`.
 
-- **Gmail** treats "no container" as a real state (All Mail), so
-  `batchModify`/`modify` removing the last container is an ARCHIVE and
-  the message lands in the `role = "archive"` mailbox. See
-  `docs/protocols/gmail.md`.
-- **IMAP** destroys it: `EXPUNGE` on the last mailbox membership
-  removes the message outright.
-- **Graph** never reaches the case; a move always writes exactly one
-  non-empty parent folder.
-
-`Mailbox/set` honours `name`, `parentId`, `sortOrder`, `role`,
-`isSubscribed` on both create and update. Destroy fails with
-`mailboxHasEmail` while any email still references the mailbox
-in its `mailboxIds` - including one hidden from JMAP by IMAP `\Deleted`,
-since the destroy drops the mailbox without touching its members and
-letting it through would leave that email naming a gone mailbox (an
-accepted side channel: such a mailbox reports `totalEmails: 0` yet
-refuses until IMAP expunges) - and with `mailboxHasChild` (RFC 8621 §2.5) while
-any mailbox that survives the call still names it as `parentId`. A
-child destroyed in the SAME call stops blocking its parent, but only
-once it is actually gone: destroys run in waves, so a child refused
-for its emails keeps its parent alive rather than leaving a dangling
-`parentId`. `destroyed` lists ids in the order they went (children
-first).
-
-A `parentId` (create or update) must name a mailbox of the request's
-account other than the mailbox itself. Whether the new parents close a
-CYCLE is judged on the forest the whole call leaves behind, not record
-by record: RFC 8620 §5.3 allows a transiently invalid intermediate
-state, so a swap (A leaves B while B moves under A) applies, while the
-parent changes that would really sit on a cycle are refused
-(`invalidProperties`, `parentId`).
-
-The remaining creates, updates and destroys also have to leave a
-valid shared mailbox tree, including unique sibling names, roles
-and protocol paths. A valid final tree can reuse a name freed by
-another operation in the same call. If the proposed final tree
-conflicts, the server restores the pre-call mailbox image and
-creation-id map, then applies operations in order with per-object
-`invalidProperties` refusals. Each operation in this replay has
-to be valid against the tree reached so far. See RFC 8620 section 5.3.
-
-Server-assigned ids are deterministic for byte-stable transcripts:
-created emails come back as `mock-email-<n>`, mailboxes as
-`mock-mailbox-<n>`, events as `mock-event-<n>`, contacts as
-`mock-contact-<n>` (and Graph categories as `mock-category-<n>`).
-Counter values reset across fixture loads (and on
-`POST /test/fixture/reset`). Within a run a minted id is never issued
-again, even after its record is destroyed: a reissued id would alias a
-client's stale references (a `createdIds` map, a cached record). Each
-counter also learns every id of its own shape any path creates (a
-change script authoring one), and skips an id that is live. A change
-script that authors a destroyed id again on purpose is fault
-injection, and so is a CalDAV / CardDAV client PUTting a deleted href
-again (ordinary client traffic there); the mint paths never do it, and
-the change log reports such a reissue correctly - an update, not a
-cancelled create and destroy.
+Generated ids use `mock-email-<n>`, `mock-mailbox-<n>`,
+`mock-event-<n>` and `mock-contact-<n>`. The server skips previously
+issued ids even after deletion. A change script can deliberately
+reuse an id. Reset restores the initial counters.
 
 ### Account scoping
 
-RFC 8620 §5.3 scopes every id in a `/set` call to the request's
-`accountId`. Across `Email/set`, `Mailbox/set`, `CalendarEvent/set`,
-`ContactCard/set` and `Email/import`:
+An update or destroy targeting another account's record gives
+`notFound`. A missing or foreign container gives `invalidProperties`
+on the membership field. For email updates the check applies to the
+final set, so removing a nonexistent membership works as long as the
+email still has a valid mailbox.
 
-- a record in another account is `notFound` to update and destroy,
-  exactly as it is to `/get` (and an update that fails is reported
-  under the resolved server id, never under a `#creationId`);
-- a container a record is placed in - an email's `mailboxIds` member,
-  a mailbox's `parentId`, an event's `calendarIds`, a card's
-  `addressBookIds` - must exist AND belong to the request's account,
-  on create and on update alike; a missing or foreign one is
-  `invalidProperties` naming the property. An email whose
-  `mailboxIds` straddle two accounts is refused, and a created record
-  lives in the request's account (never in whichever account its first
-  container happened to belong to);
-- for an email patch the check runs on the folded result, so removing
-  a membership (`mailboxIds/<id>: null`) never needs `<id>` to exist;
-- an event and a card live in exactly one container in the fixture, so
-  a whole `calendarIds` or `addressBookIds` map must have exactly one
-  key with value `true`. A member-path update is applied to the current
-  set. A move sends `calendarIds/<old>: null` and
-  `calendarIds/<new>: true`, or the corresponding `addressBookIds`
-  paths. These two properties also accept `false` as a compatibility
-  spelling for removal by path. A patch must leave exactly one
-  container or it returns `invalidProperties`. A move is an update in
-  the account-wide JMAP changes. Graph's source `calendarView/delta`
-  emits a tombstone for each row that leaves the tracked window, and
-  the destination delta emits the rows that enter its window. Graph's
-  `contactFolders/{id}/contacts/delta` uses the contact's recorded
-  placement to emit a tombstone in the source and a contact row in the
-  destination.
-
-`EmailSubmission/set` scopes only what it models: the `emailId` it
-submits must be a JMAP-visible email of the request's account
-(`notCreated` otherwise), the required `identityId` must be one of that
-account's identities whose address covers the message From and any
-explicit envelope MAIL FROM (see "Identities"), and the implicit
-`Email/set` acts on that email. Its `update` and `destroy` maps resolve
-submission ids among the request account's own rows (see
-"Submissions"); another account's submission is `notFound`.
-
-The rule is one function per container kind (`jmap_scope::SetScope`),
-shared by every create and update path. The test-admin change script's
-`email_update` / `mailbox_update` ops run through the same patch
-appliers scoped to the record's own account, and `email_move` /
-`mailbox_destroy` apply the same account and `mailboxHasChild` rules.
+Calendar events and contact cards must each belong to exactly one
+container. A move within the account is an update in JMAP changes.
+See [calendars](jmap-calendar.md) and [contacts](jmap-contacts.md)
+for the corresponding patches.
 
 ### Creation references
 
-RFC 8620 §3.3 / §5.3: any Id position in a `/set` call may carry
-`#<creationId>`, naming the record a create earlier in the same API
-request produced. The mock keeps ONE request-wide, untyped map, seeded
-from the request's `createdIds` and grown by every successful create
-of every method (`Email/set`, `Mailbox/set`, `CalendarEvent/set`,
-`ContactCard/set`, the `Email/import` `emails` keys, and
-`EmailSubmission/set`). A reused creation id maps to the most recent
-SUCCESSFUL create. References resolve in update keys and destroy
-entries (an unknown one is `notFound`), and in `mailboxIds` keys and
-`mailboxIds/#x` paths, `parentId`, `calendarIds`, `addressBookIds` and
-a plain `EmailSubmission` `emailId` (an unknown one is
-`invalidProperties`). Mailbox creates within one call run in
-dependency order, so a child may name a parent that sorts after it;
-creates that wait on each other are refused as a cycle.
+Use `#<creationId>` to refer to a successful create earlier in the
+same request, as in the [submission example](#submissions).
+`Email/set`, `Mailbox/set`, `CalendarEvent/set`, `ContactCard/set`,
+`Email/import` and `EmailSubmission/set` contribute to the same map.
+A reused name resolves to its most recent successful create. Supply
+`createdIds` on the request to seed the map and receive it back.
+Send `createdIds: {}` to get just this request's creations.
 
-The response carries `createdIds` iff the request did, holding the seed
-plus every creation. This is distinct from the RFC 8620 §3.7 result
-reference (`"#emailId": { resultOf, name, path }`) the client's send path
-uses, which keeps resolving against earlier responses as before.
-An empty `createdIds` request object asks the server to return the map.
-Submission success actions use `#<submissionCreateId>` keys in
-`onSuccessUpdateEmail` or `onSuccessDestroyEmail`.
+- Email, Mailbox, CalendarEvent and ContactCard resolve references
+  in update keys and destroy entries. An unknown reference gives
+  `notFound`. Use literal ids for Identity and EmailSubmission updates
+  and destroys.
+- References in `parentId`, `mailboxIds`, `calendarIds`,
+  `addressBookIds` and submission `emailId` or `identityId` must resolve
+  to valid targets or the item gets `invalidProperties`. Mailbox creates
+  in one call can name a parent created in that call. Cycles fail.
+- Submission success actions use `#<submissionCreateId>` for a create
+  and the submission id for an update or destroy.
 
-## `Thread/get`
+The separate result-reference syntax works only for the submission
+email id. Instead of `"emailId":"#draft"`, the example can use
+`"#emailId":{"resultOf":"compose","name":"Email/set","path":"/created/draft/id"}`.
+The server looks up the earlier call id and reads a string at the JSON
+pointer, without checking `name`. Avoid general result references like
+`#ids` on `Email/get`. Without an explicit `ids` field that call lists
+all messages.
 
-RFC 8621 §3.
+## Identities
 
-- Request: `{ accountId, ids }`. `ids = null` (or omitted) lists
-  every thread in the account; an explicit id array returns matched
-  threads, unknown ids land in `notFound`.
-- Per Thread object: `{ id, emailIds }`. The mock has no separate
-  thread resource - threads are derived from each email's
-  `thread_id` (which defaults to the email's own id when the fixture
-  doesn't set one, so an un-threaded fixture is all single-message
-  threads). Server-created replies in the paths listed under "Threading"
-  in `docs/fixture-format.md` can join their parent's thread
-  (`Fixture::reply_thread`, the v0 form of the RFC 8621 §3 suggestion):
-  its `inReplyTo` ids, then its `references` last to first, are looked
-  up as Message-IDs in the same account, and the first match whose
-  subject equals the new one after stripping leading `[list]` tags and
-  `Re:` / `Fwd:` / `Fw:` / `Aw:` / `Sv:` / `Vs:` prefixes (whitespace
-  and case ignored) gives its `thread_id`. No match, or a deliberately
-  changed subject, leaves the message its own thread. Authored fixture
-  mail is never re-threaded. `emailIds` is sorted by `receivedAt` ascending (RFC 8621
-  §3) with `id` lexicographic as a deterministic tiebreak.
-- Reads scope to the request's `accountId` via `jmap_emails_for`, so a
-  multi-account fixture's secondary threads don't leak and a message
-  hidden by IMAP `\Deleted` is not a member.
-- `state` is the requesting account's data state token, like the other
-  `/get` responses.
+Use `urn:ietf:params:jmap:submission` for `Identity/get`,
+`Identity/changes` and `Identity/set`. Every account supports it.
+`Identity/get` lists the request account's identities or fetches by id.
+`Identity/set` accepts updates to `name`, `textSignature`,
+`htmlSignature` and `replyTo`, and returns successful ids in `updated`.
 
-`Thread/changes` (RFC 8621 §3.2) is served. Mail sync uses
-`Email/changes` and `Mailbox/changes`, rejects Thread cursors, and
-builds thread inventory from Email inventory. The mock projects
-thread changes from the same
-per-email JMAP visibility record `Email/changes` walks (below): a
-thread whose visible membership appeared in the window is `created`,
-one that emptied (its last visible email destroyed or hidden) is
-`destroyed`, and one that kept a visible member while that membership
-changed is `updated`. A member's keyword change leaves the Thread -
-which is only its `emailIds` - unreported. The record keeps each
-email's `thread_id`, so a destroyed email still tombstones its thread.
-Unknown / evicted `sinceState` -> `cannotCalculateChanges`.
+The [fixture's sending identities](../fixture-format.md) (`[[send_as]]`)
+are also visible through Gmail `sendAs`. Each account has at least its
+own address. Several identities can share an address, so select by id.
 
-## IMAP `\Deleted` is invisible to JMAP
+- `Identity/get` returns each requested id once. An unknown or foreign
+  id appears in `notFound`. Use `properties` to narrow the response.
+  The id is always present. The three string fields above default to
+  `""`, `replyTo` defaults to null, `bcc` is always null and `mayDelete`
+  is false. For more than 500 identities, request batches by id.
+- `Identity/set` refuses creates and deletion of existing identities
+  with `forbidden`. Unknown update or destroy ids give `notFound`.
+  Mistyped `create`, `update`, `destroy` or `ifInState` arguments give
+  method-level `invalidArguments`. Nested paths give `invalidPatch`.
+  Changing `id`, `email` or `mayDelete`, setting a string field to null
+  or sending unknown properties gives `invalidProperties`. A non-null
+  `bcc` gives `forbidden`.
+- `Identity/changes` reports updates only. An unchanged update still
+  appears in the set response's `updated` but leaves the account state
+  unchanged. Empty and absent strings count as equal.
 
-RFC 8621 §4.1.1: JMAP has no `\Deleted` keyword, and a message carrying
-it MUST NOT be visible over JMAP, counts included. The fixture spells
-IMAP `\Deleted` as the keyword `$deleted` (compared case-insensitively),
-and every JMAP read and id lookup goes through
-`Fixture::jmap_emails_for`, which drops such a message:
+### Sender checks
 
-- `Email/get` reports it `notFound`; `Email/query`, `Thread/get` and
-  `Mailbox/get` counts (`totalEmails`, `unreadEmails`, the thread
-  counts) leave it out; the `/jmap/download/{accountId}/...` blobs of
-  it 404 (that route resolves within its path `accountId`).
-- `Email/set` update / destroy of it is `notFound`; `EmailSubmission/set`
-  naming it is `invalidProperties` on `emailId`, as for any missing
-  email.
-- `Email/changes` reports by visibility at both ends of the window, not
-  by what the log recorded: `record_transition` stores, for every email
-  a transition touches, whether JMAP could see it before and after
-  (`JmapVisibility`, against the `Fixture::observed` ledger, which
-  is part of the reset baseline). Per email, hidden -> visible is
-  `created`, visible -> hidden `destroyed`, visible -> visible
-  `updated`, hidden throughout nothing - which also yields RFC 8620
-  §5.2 dominance. So an IMAP `STORE +FLAGS (\Deleted)` leaves JMAP as a
-  destroy and its undo comes back as a create; an update to an unseen
-  id is reported only if it becomes visible.
-- A JMAP write may not SET the keyword: an `Email/set` create, an
-  `Email/import`, an `Email/set` update and an `onSuccessUpdateEmail`
-  patch that would add `$deleted` are `invalidProperties` naming
-  `keywords`. Here it would not be a user keyword but IMAP `\Deleted`,
-  hiding the message from its own writer. The change-script
-  `email_update` op shares the patch code but is not a JMAP write, so
-  it can still stage the flag.
-- `Mailbox/set` destroy still counts a hidden member (see
-  "`Email/set` and `Mailbox/set`").
+Each submission create needs a valid `identityId` for that account.
+An absent, invalid or foreign id gives per-item `invalidProperties`.
+No success action runs for a refused creation.
 
-Graph and Gmail never projected `$deleted` and are unaffected.
+- The identity must cover every mailbox in every From header of the
+  actual message. An uncovered or missing From gives `forbiddenFrom`.
+  A matching Sender header cannot substitute for From.
+- An explicit `envelope.mailFrom.email` must also match the identity
+  or the item gets `forbiddenMailFrom`. An empty reverse path works.
+- Matching uses SMTP mailbox syntax. The domain ignores ASCII case
+  and the unquoted local part must match exactly. Thus `alias@x`
+  covers `"alias"@x`. A bare `*@domain` permits any mailbox at that
+  domain, while `"*"@domain` names one literal mailbox. Address
+  literals must follow RFC 5321. For example, `a@[x]` fails.
+- A known parsing limitation affects `Name <"a>b"@x>`. The first
+  `>` ends the address early and the submission gets `forbiddenFrom`.
+  The bare `"a>b"@x` works.
 
-## Contacts (`AddressBook/*` + `ContactCard/*`)
+## Submissions
 
-RFC 9610 (JMAP for Contacts) over RFC 9553 (JSContact). A
-`ContactCard` is a JSContact Card object plus a server-set
-`addressBookIds` membership map; an `AddressBook` is the JMAP
-projection of a contact folder. Handlers live in
-`src/jmap_contacts.rs`.
+Use `EmailSubmission/set` to submit a visible email with a matching
+identity from the same account. For example, with `fixtures/jmap-small.toml`,
+read `Identity/get` and replace `IDENTITY_ID` with the id for
+`test@example.com`. Send the following two calls together in
+`methodCalls`, listing the core, mail and submission capabilities.
 
-The mock advertises `urn:ietf:params:jmap:contacts` when the fixture
-carries any `[[contact_folder]]`, with `maxAddressBooksPerCard: 1`
-and `mayCreateAddressBook: false`.
-
-An AddressBook includes `id`, `name` (defaults to "Address Book"),
-`isDefault` and `myRights`. The projection grants `mayRead` and
-`mayWrite`, reports `mayShare` and `mayDelete` as false, and serves
-`shareWith: null`.
-
-What the mock serves:
-
-- `AddressBook/get` - one AddressBook per fixture `ContactFolder`
-  (`id`, `name`, `isDefault`, `sortOrder: 0`, `isSubscribed: true`,
-  `myRights` as above). `ids = null` lists; an id array partitions.
-- `ContactCard/get` - a Card per fixture `Contact` with `@type`
-  `"Card"`, `version` `"1.0"`, `id` + `uid` (both the contact id),
-  `addressBookIds: { <folder_id>: true }`, `kind: "individual"`, and
-  each stored field below; an empty field emits no map.
-
-Card projection (one codec, `src/jmap_contacts.rs`, read and write):
-
-| Model | JSContact |
-|---|---|
-| `display_name` | `name: { @type: Name, full }` |
-| `emails[i]` | `emails.e<i+1>: { @type: EmailAddress, address, <label>, pref? }` |
-| `phones[i]` | `phones.p<i+1>: { @type: Phone, number, <label>, pref? }` |
-| `organizations[i]` | `organizations.o<NNNN>: { @type: Organization, name }` (`""` for a title-only org) + `titles.t<NNNN>: { @type: Title, kind: title, name, organizationId: o<NNNN> }` when titled; NNNN is the 1-based index zero-padded to 4 |
-| `addresses[i]` | `addresses.a<i+1>: { @type: Address, components, isOrdered: false, full?, <label>, pref? }`; components are one `name` per street line, then `locality`, `region`, `postcode`, `country` |
-| `notes` | `notes.n1: { @type: Note, note }` |
-| `photo` | `media.p1: { @type: Media, kind: photo, uri }` (`ContactPhoto::uri`, so inline bytes are a base64 `data:` URI) |
-
-Label rule (`<label>` above): `home` is `contexts: { private: true }`,
-`work` is `contexts: { work: true }`, an address's `billing` /
-`delivery` their own contexts, and a phone's RFC 9553 feature kinds
-(`mobile`, `voice`, `text`, `video`, `main-number`, `textphone`,
-`fax`, `pager`) a `features` key. For custom labels, email and phone
-entries use free-text `label`. RFC 9553 has no `Address.label`.
-The mock puts a custom postal label in one `contexts` key. It preserves
-the exact spelling, including case, commas and empty strings. Bare
-unregistered keys such as `summer` are a mock extension to RFC 9553's
-registered or vendor-defined context values.
-
-On write, a `private` context stores `home`. Every other single
-context, a phone feature key, and a legacy `label` input store their
-strings verbatim. A stored literal `private` and stored `home` both
-appear as the `private` context. Echoing that context in an explicit
-address write stores `home`.
-Preference: `pref: 1` marks the stored primary (at most one per list).
-
-Write rule: store or refuse, never drop. `ContactCard/set` create and
-update use the same property codec. An update reads only the top-level
-properties the patch names. A supplied `null` removes that property.
-Omitted card data stays in its stored form, including the address labels
-and inline photo media type. Organizations and titles share one stored
-list. If the patch names just one, the other comes from the stored read
-projection and the two are interpreted together. An organizations-only
-patch must retain any keys referenced by the stored titles.
-Each of these is `invalidProperties` naming the property, with nothing
-written: a `pref` other than 1 (the model keeps a flag, not a rank);
-two `pref: 1` in one list (`Contact::check_preferences` on the final
-contact); more than one `contexts` / `features` key, or two label
-sources on one entry; an address component kind other than `name` /
-`locality` / `region` / `postcode` / `country`, or a scalar component
-given twice; an organization key other than `name` (so `units`); a
-title of `kind` other than `title`, a title naming no organization, or
-two titles on one organization; more than one note; a `media` entry of
-any kind but `photo`, more than one photo, or a base64 `data:` URI
-with invalid bytes or an invalid inline media type (see
-[fixture photo rules](../fixture-format.md)); a Card property with no slot
-(`nicknames`, `onlineServices`, ...); a client-chosen `id` / `uid`, or
-a `@type` / `version` / `kind` other than `Card` / `1.0` /
-`individual`; and a pointer below a stored map (`emails/e1/pref`),
-because map keys are derived from position and not kept. Map entries
-are read in numeric key order (`e2` before `e10`), so a client's
-unpadded `e0`..`e10` keys keep list order. A title with no
-`organizationId` is a title-only organization; an empty organization
-name reads back as none.
-
-For writes to emails or the organizations and titles pair, hidden
-parts are carried from the stored contact with `carry_hidden`: an
-email's display name (Graph `emailAddress.name`) by address, an
-organization's department by organization name. Empty and absent names
-share the same identity for this match. A changed address or organization
-identity is a removal plus an addition, so nothing carries to it. A
-write matching duplicate stored identities with different hidden values
-is ambiguous and returns `invalidProperties`.
-`ContactCard/get` emits known `created` and `updated` instants as
-UTCDateTime strings. Create and update accept either date as a
-UTCDateTime string or null. Dates are independent. A missing creation
-date on update preserves the stored value. A content edit with an
-omitted or echoed `updated` clears the revision and reports
-`{"updated": null}` for that card in the SetResponse. An address-book
-move alone preserves the revision.
-
-- `ContactCard/query` - `Email/query`-shaped envelope. Filter conditions
-  are AND-ed. Supports `inAddressBook` (folder membership), `text`
-  (case-insensitive substring within a displayed name, email address,
-  phone number, organization name, title, postal address component or
-  full address, note, or custom label, including postal labels carried
-  in `contexts`),
-  `createdBefore`, `createdAfter`, `updatedBefore` and `updatedAfter`.
-  A date bound must be a UTCDate string or the method returns
-  `invalidArguments`. Before is exclusive and After is inclusive.
-  A missing date fails any bound on that property. This includes
-  `updated` after a content edit clears the revision. Nested
-  FilterOperators support AND, OR and NOT. An unknown condition
-  returns `unsupportedFilter`.
-  Supports `position`, `limit`, `calculateTotal`, and anchor continuation.
-  Sort keys `created` and `updated` compare instants in the requested
-  direction. Missing dates sort last in either direction. Ties fall
-  through to the next key, then to ascending id, the default order.
-  Collation is ignored for dates. Other sort properties return
-  `unsupportedSort`, including `name/given`, `name/surname` and
-  `name/surname2`. People name parts and CardDAV's retained `N`
-  are protocol-specific. The anchor resolves against the filtered and
-  sorted result set. A missing anchor returns `anchorNotFound`.
-- `ContactCard/changes` - the account-wide walk
-  (`contact_delta_since_any`; JMAP has no per-address-book filter on
-  `/changes`). A card moved between address books is one update here,
-  never a destroy. Unknown / evicted
-  `sinceState` returns `cannotCalculateChanges`.
-- `ContactCard/set` - create / update / destroy through
-  `Fixture::mutate`, recording the `contact_*` transitions Graph and
-  People observe (a JMAP create surfaces in a follow-up Graph
-  `contacts/delta`). Create
-  mints `mock-contact-<n>` and pins the card's account from its
-  `addressBookIds` folder, only once the card is known good (a refused
-  create mints nothing). Every Card property applies per the write rule
-  above. `addressBookIds` accepts a replacement object or member
-  pointers. The client moves a card by replacing the map with the sole
-  destination. The result must contain exactly one address book for
-  the fixture `Contact`, else `invalidProperties`. Create and update
-  require an existing address book in the request's `accountId`.
-  Updating or destroying a card in another account returns `notFound`.
-
-All reads scope by `accountId`. Still out of scope
-(`unknownMethod`): `AddressBook/set`, `AddressBook/changes`,
-`ContactCard/copy` and `ContactCard/queryChanges`.
-
-## Things the mock can return as null/empty without breaking sync
-
-- `bcc`, `replyTo`, `inReplyTo`, `references`, `messageId`.
-- `attachments` (empty array), with `hasAttachment: false`.
-- `parentId`, `role`, `myRights`, `isSubscribed` on mailboxes.
-
-## Principals (RFC 9670)
-
-Scope: resolving the OWNER EMAIL of a foreign / shared account, and
-nothing else. `src/jmap_principals.rs`.
-
-The session capability's `accountIdForPrincipal` identifies the
-account hosting the principal view. The mock also advertises principals
-in that account's `accountCapabilities`.
-
-Shapes served:
-
-```jsonc
-// session capabilities
-"urn:ietf:params:jmap:principals": {
-  "currentUserPrincipalId": "principal-<caller account id>",
-  "accountIdForPrincipal": "<caller account id>"
-}
-// per-account accountCapabilities, on EVERY account
-"urn:ietf:params:jmap:principals:owner": {
-  "accountIdForPrincipal": "<caller account id>",
-  "principalId": "principal-<that account's id>"
-}
+```json
+[
+  ["Email/set", {
+    "accountId": "account-1",
+    "create": {
+      "draft": {
+        "mailboxIds": {"mbx-inbox": true},
+        "from": [{"email":"test@example.com"}],
+        "to": [{"email":"reader@example.com"}],
+        "subject": "Test",
+        "textBody": [{"partId":"p","type":"text/plain"}],
+        "bodyValues": {"p":{"value":"Hello"}}
+      }
+    }
+  }, "compose"],
+  ["EmailSubmission/set", {
+    "accountId": "account-1",
+    "create": {"send":{"emailId":"#draft","identityId":"IDENTITY_ID"}},
+    "onSuccessUpdateEmail": {"#send":{"mailboxIds":{"mbx-archive":true}}}
+  }, "submit"]
+]
 ```
 
-`Principal/get` returns the RFC 8620 get envelope - `accountId`,
-`state`, `list`, `notFound`, all four mandatory (`state` is the
-requesting account's own token, RFC 8620 §5.1) - with each principal
-projected as `{ id, type: "individual", name, email }`. `name` and
-`email` are both the fixture `[[account]] name`, which is the account's
-email address by mock-wide convention.
+Expect a created email, a final submission, and an implicit `Email/set`
+result for the move to Archive. Check all three results. A failed move
+does not undo a successful submission. There is no SMTP transaction,
+automatic Sent copy or recipient delivery. Use `onSuccessUpdateEmail`
+to file a copy in a fixture's Sent mailbox.
 
-Principal ids derive from account ids (`principal-<account_id>`), so
-the mapping is total and reversible with no fixture authoring.
+### Inspect submissions
 
-The request account hosts the principal data. Lookup across the
-fixture's account principals allows that account to return the owner
-of a foreign mailbox.
+`EmailSubmission/get` lists the account's submissions when `ids` is
+absent or null. An id array returns each requested id once, including
+in `notFound`. Use `properties` to narrow the response. The server
+always includes `id` and refuses unknown properties with
+`invalidArguments`.
 
-Out of scope, and honestly `unknownMethod`: `Principal/set`,
-`Principal/changes`, `Principal/query`, and the `ShareNotification`
-family.
+`EmailSubmission/query` can check for pending or final submissions of
+an email using `emailIds` and `undoStatus` filters. The query walks the account's
+submission ledger in creation order by default. Filters accept nested
+`AND`, `OR` and `NOT` (`NOT` matches when none of its children match).
+Conditions accept `identityIds`, `emailIds`, `threadIds`, `undoStatus`,
+`after` and `before`. All keys in a condition must match, and an empty
+condition matches every row. `after` is inclusive and `before` is
+exclusive, both comparing UTCDate bounds to the stored `sendAt` at full
+precision. Every branch is validated before evaluation. Malformed
+filters return `invalidArguments` and unsupported condition keys return
+`unsupportedFilter`. The query sorts by `emailId`, `threadId` and
+`sentAt` in comparator order, retaining ledger order for ties. The
+`sentAt` comparator uses the row's `sendAt` instant, including scheduled
+holds. Anchors resolve against the filtered, sorted result set. Its query
+state is the submission revision and `canCalculateChanges` is false.
 
-## Calendar surface
+Each submission has `id`, `identityId`, `emailId`, `threadId`, `envelope`,
+`sendAt` and `undoStatus`. `deliveryStatus` is null. `dsnBlobIds` and
+`mdnBlobIds` are empty. The created entry includes `id`, `threadId`,
+`sendAt` and `undoStatus`. Ids are `submission-<n>` per account. You
+can submit one email multiple times. Fixture reset clears submissions.
 
-The calendar methods project events as JSCalendar (RFC 8984) objects.
+### Envelopes
 
-- `Calendar/get` - no ids = list all. Reads `id`, `name`, `color`,
-  `isDefault` and `myRights` per entry; ignores `isVisible` /
-  `isSubscribed` / `sortOrder` but they must serialize cleanly.
-  `timeZone` is the fixture calendar zone (UTC for none). `state` is
-  read for the calendar-list state token; it is the requesting
-  account's data state, shared with every other JMAP type.
-- `myRights` projects the fixture calendar role (`[[calendar]]
-  access_role`, Google's vocabulary): an owner holds every right; a
-  writer every one but `mayShare` and `mayDelete` (rights over the
-  calendar itself); a reader `mayReadFreeBusy` and `mayReadItems`; a
-  free/busy reader `mayReadFreeBusy` only. `CalendarEvent/set` refuses, per item with `forbidden`, a
-  create in, an update of, a move out of or into, and a destroy in a
-  calendar whose role writes no events (`CalendarRole::can_write_events`,
-  the rule every calendar listener enforces). Reads are not gated:
-  the role simulates write capability, not free/busy isolation.
-- `Calendar/changes` - the shared `/changes` handler over
-  `Fixture::jmap_changes` (see § "`/changes` paging"), an
-  account-wide walk of the requesting account's change log.
-- Event reads and writes resolve only events whose parent calendar is
-  listed in the event's account. CalDAV DELETE unlists the calendar,
-  so `CalendarEvent/get` and `/query` omit its events, and explicit
-  reads, updates and destroys report `notFound` for their ids. Moving
-  an event through `calendarIds` also requires a listed source.
-  MKCALENDAR restores access to the retained events.
-- `CalendarEvent/get` - no ids = list all. Returns JSCalendar
-  objects with `id`, `uid`, `calendarIds`, `title`, `description`,
-  `start` (LocalDateTime "%Y-%m-%dT%H:%M:%S" or "%Y-%m-%d" all-day:
-  the wall clock the event was written at, see "Durations" below),
-  `duration` (ISO 8601 as RFC 8984 1.4.6 applies it: whole days are
-  nominal, added to the local start in the event's zone, then exact
-  time; see "Durations" below), `timeZone` (the zone the
-  event was written in, "UTC" for none and for every all-day event),
-  `showWithoutTime` for all-day, `status` (confirmed, tentative
-  or cancelled), optional `freeBusyStatus` (free or busy) and
-  `privacy` (public, private or secret), and a single named location
-  keyed by `loc1`. Cancelled events remain queryable and hydratable.
-- `participants` contains address-derived keys and the stored roles,
-  kind, response and `expectReply` where present. A participant can
-  be the owner, an attendee, or both. The owner has key `org` and
-  also supplies `organizerCalendarAddress`. The mock synthesizes an accepted
-  response for an organizer with no authored or written response. Mailbox participants serve the
-  decoded `email`, canonical `calendarAddress` and `sendTo.imip`.
-  URI-only participants serve `calendarAddress` without a mailbox.
-  Writes resolve `calendarAddress`, then `sendTo.imip`, then
-  `email`. The iMIP form requires a single mailbox and no headers.
-  Mailbox identity compares the unquoted local part exactly and the
-  domain case-insensitively. The non-owner key derives from that
-  identity with byte escaping, or a hash when it would exceed the
-  JMAP Id limit. Duplicate identities get distinct suffixes in
-  roster order and are ineligible for an ambiguous RSVP.
-  The server-set `isOrigin` is true with no organizer or when the
-  organizer's mailbox matches the account's own scheduling address
-  under the mock's case-insensitive account lookup convention.
-- `CalendarEvent/query` serves an `Email/query`-shaped envelope.
-  Range filters support `inCalendar`, `after` and `before`, with a
-  request `timeZone` for interpreting local bounds. Search supports `text`.
+An explicit `envelope` needs a `mailFrom` address and a `rcptTo` array
+of addresses. Each address needs a single-line `email` string. Optional
+`parameters` can be null or a map of strings to strings or null.
+Angle brackets are allowed only inside a valid mailbox such as
+`"a>b"@x`. Do not wrap addresses in SMTP path brackets. A malformed
+envelope gives `invalidProperties` on `envelope`. See [sender checks](#sender-checks).
 
-  The mock accepts `position`, `limit`, `calculateTotal`, and
-  `anchor` / `anchorOffset`. `calculateTotal` must be a boolean when
-  supplied. The sort accepts `start`, `uid`, and `recurrenceId` in
-  comparator order. `isAscending` defaults to true. Missing, null, or
-  empty `sort` defaults to ascending `start`. Sort by the stored start
-  of the series or single event, using instants for zoned events and
-  UTC readings of all-day and floating labels. `uid` is the event id,
-  compared using the common text collation rules.
-  Every stored event ties on `recurrenceId`. When all comparators tie,
-  the smaller id sorts first. A malformed comparator returns
-  `invalidArguments` and an unsupported property or collation returns
-  `unsupportedSort`. Resolve the anchor against the filtered, sorted ids.
-  An anchor missing from those results returns `anchorNotFound`.
+Omit the envelope or send null to derive it from the message.
 
-  Filters accept nested `AND`, `OR` and `NOT`. `NOT` matches
-  when none of its children match. Every branch is validated before
-  evaluation. Malformed operators return `invalidArguments`, and unknown
-  conditions return `unsupportedFilter`.
+- The sender candidate is the first address of the last Sender field,
+  or of the last From field if Sender is absent. If it fails the identity
+  check, the server uses the identity address. For a wildcard identity
+  it uses the first address of the last From field or the first From
+  mailbox available.
+- Recipients include To, Cc and Bcc in header order. For duplicate
+  mailboxes the first spelling wins. Domain case is ignored, local
+  part case matters, and non-mailbox strings compare exactly. Derived
+  recipients that fail the explicit address rule give
+  `invalidRecipients` with a list of failing addresses. An empty
+  recipient list in either form gives `noRecipients`.
 
-  With `expandRecurrences` omitted or false, the query returns stored
-  series ids. A true value returns `cannotCalculateOccurrences` with
-  a description identifying expanded queries as unsupported, before
-  validating the filter and even for a zero-width window. Other values,
-  including null, return `invalidArguments`. The calendar account
-  capability reports `maxExpandedQueryDuration: "PT0S"` because the
-  JMAP surface only serves unexpanded queries.
+### Scheduling and cancellation
 
-  Each time predicate matches independently, as specified for unexpanded
-  series in
-  [JMAP Calendars draft-26 section 5.11.1](https://www.ietf.org/archive/id/draft-ietf-jmap-calendars-26.html#section-5.11.1).
-  A live occurrence must end strictly after `after`, and a live
-  occurrence must start strictly before `before`. A recurring series
-  may therefore match even if no occurrence overlaps the window.
-  Exclusions and overrides apply to each occurrence before evaluation.
+Submission state is a separate `<seed>.sub<n>` revision per account.
+Each set that changes submissions moves it once. Use this state for
+`ifInState`. A mismatch gives `stateMismatch` without changes.
 
-  Bounds are JSCalendar `LocalDateTime`s (no suffix, upper-case `T`,
-  fractional precision kept). Timed occurrence endpoints are read as
-  civil labels in the query's `timeZone` (an IANA id, default `Etc/UTC`).
-  Floating endpoints and durations are evaluated in that zone. All-day
-  events compare their date labels at midnight. Gap labels are valid
-  thresholds, and the repeated readings of a fold compare by their
-  local digits. A `UTCDate`, a Unix integer, an unknown zone, or a null
-  `timeZone` returns `invalidArguments`.
-- `recurrenceRules`: every JSCalendar `RecurrenceRule` property is
-  stored or refused (`invalidProperties`): a sub-daily `frequency`, a
-  non-Gregorian `rscale`, a `skip` other than `omit`, a leap month, an
-  unknown property, a second rule, or an RFC 5545 MUST-NOT
-  combination is refused. A recurring event must start on a whole
-  second and its exclusions name whole seconds.
-- `CalendarEvent/changes` - the shared `/changes` handler over
-  `Fixture::jmap_changes`: one account-wide walk (JMAP carries no
-  calendar-id filter on `/changes`, and a per-calendar union would
-  report a moved event destroyed). Unlisting a calendar reports
-  its events as destroyed. Restoring it reports retained events as
-  created to a client that last synced while they were hidden.
-  A window spanning both steps reports surviving events as updated.
-  Returns `cannotCalculateChanges` for unknown or evicted states, or
-  when no safe transition boundary fits `maxChanges`. Unlisting
-  a calendar and hiding its events is one transition.
-  The final calendar's removal still sends the `CalendarEvent`
-  WebSocket state change when it hides events.
-- `CalendarEvent/set` - create / update / destroy. Mutations bump
-  `Fixture::state` and record `event_*` transitions (same shape
-  Graph and CalDAV writes use), so a JMAP create surfaces in a
-  follow-up Graph `calendarView/delta`.
-  The account advertises `maxCalendarsPerEvent: 1`,
-  `mayCreateCalendar: false`, and `maxParticipantsPerEvent: 256`.
-  The participant limit includes the organizer and applies to the base
-  event and each occurrence's effective participant set.
-  `minDateTime` and `maxDateTime` are inclusive UTC bounds,
-  `1970-01-01T00:00:00Z` through `2099-12-31T23:59:59Z`.
-  They cover the stored JSCalendar dates in `start`, the recurrence
-  rule cutoff, explicit recurrence keys and override starts, and
-  absolute alerts. All-day and still-floating values use their labels
-  read as UTC. Durations and generated occurrences can extend beyond
-  the bounds. An update may retain a staged out-of-range date in its
-  original property or slot and may retain or reduce a staged
-  over-limit participant count. A write exceeding these limits returns
-  a per-item `invalidProperties` error.
-  `timeZone` is stored (a known IANA id, else `invalidProperties`;
-  `null`, JSCalendar's floating time, reads as UTC on write: the client's
-  JMAP writer anchors a floating time to UTC itself and never sends
-  it) and a timed `start` is read in it. Floating events: only CalDAV
-  writes one; `/get` serves it with `timeZone: null` and its civil
-  `start` when every endpoint floats, and as it reads in its
-  calendar's zone when it mixes a floating and a zoned endpoint
-  (JSCalendar has one `timeZone` and a duration, so it cannot spell
-  the pair). `CalendarEvent/query` frames floating times in the
-  query's `timeZone`. A write touching timing (`start`, `duration`,
-  `timeZone`, `showWithoutTime`, `recurrenceRules`, or an override
-  entry that moves time), and any write to a mixed event, first
-  commits the event as it reads in its calendar's zone
-  (`src/recurrence/floating.rs`); a title, participant or
-  exclusion-only patch keeps it floating. An echo of a served
-  `timeZone: null` with a new start therefore lands on UTC. A
-  zone-only patch keeps the local `start` and moves the instant; a
-  duration-only patch keeps the start instant exactly. A path patch
-  `participants/{id}/participationStatus` resolves `{id}` through
-  the same address-derived scheme `/get` emits, and is
-  `invalidProperties` when it would store nothing: an id naming no
-  participant, an address shared by several rows, another sub-property,
-  or an unknown status. The owner can be addressed through `org`.
-- Master and occurrence `locations` writes accept one named location.
-  The projected key is `loc1`. Other location fields and additional
-  locations are refused. `alerts` writes accept whole-second absolute
-  UTC or signed relative triggers measured from the start or end, and
-  `display` (the default) or `email` actions. The mock assigns
-  `alert1`, `alert2`, and so on, reading existing `alertN` keys in numeric
-  order before other keys in byte order; a key such as `alert0`,
-  `alert+1` or `alert01` is not numeric and sorts with the others, and
-  never matches an existing alarm by position. Relative offsets
-  with weeks mixed with other units become nominal days plus exact time
-  in iCalendar syntax. `null` or an empty map clears locations or
-  the JMAP-visible alerts. Unrepresentable CalDAV alarms, including
-  AUDIO, are omitted on reads and survive an alerts-map write. An
-  unchanged visible alarm with the same projected key preserves
-  its original VALARM lines or fixture-authored email fields, even when
-  the duration spelling differs. Replacing or deleting a visible alarm
-  removes its old VALARM data. CalDAV projects a new JMAP email alert
-  with the owning principal as recipient and `Reminder` as subject
-  and body. Occurrence alert echoes match the pre-write occurrence
-  at its served slot. Removing the whole slot edit removes its
-  alarm override.
-  An omitted nested `@type` implies Location or Alert respectively.
-  Alert metadata, enabled default alerts and paths below either map
-  are refused.
-- A successful whole `locations`, `alerts` or `participants` write
-  returns the canonical property in the item's `created` or `updated`
-  result when it differs from the supplied value. An occurrence map
-  correction returns the enclosing `recurrenceOverrides` property
-  when the stored slots have distinct projected keys. A cleared map
-  reads as absent and is echoed as null when it needs a correction.
-- Whole participant maps accept one owner and validate participant
-  fields, role sets, kinds and responses. Occurrence writes must keep
-  the series owner address. They can change its response. A
-  `participationStatus` can be needs-action, accepted, declined,
-  tentative or delegated.
-- Create and update validate status, availability, privacy and known
-  property shapes. An unsupported property is `invalidProperties`.
-  An `excludedDates: null` compatibility clear is accepted, and
-  unsupported exclusion rules fail the write. `uid` is assigned by
-  the server and an update may echo it. `organizerCalendarAddress`
-  must match the owner participant if supplied. A draft
-  `recurrenceRule` object or a legacy `recurrenceRules` array is
-  accepted, with reads using the legacy array. Supplying both fails.
-  Occurrence overrides can assign status and availability. Privacy
-  belongs to the whole series.
-- `recurrenceRules` `until` - the stored RRULE keeps the kind it was
-  written in: a timed series' `until` as the local reading it is
-  (read in whatever zone the event has, so a zone-only patch carries
-  the cutoff with the series, as it does `start`), an all-day
-  series' as a date. `/get` serves a stored local reading as written,
-  a UTC bound (written through CalDAV or Google) as the zone's wall
-  clock at it, and a date as its midnight for an all-day series or
-  its 23:59:59 for a timed one. `count` with `until` is refused.
-- `recurrenceOverrides` - inclusions, exclusions and edited instances.
-  An inclusion is an RDATE (the series is the start, the rule's
-  instances and every inclusion; `count` and `until` bound the rule
-  alone; inclusions alone make a series): `/get` emits it as
-  `{ "<LocalDateTime>": {} }`, which the client reads as an RDATE. One key
-  holds one value, so an excluded inclusion is served as the exclusion
-  and an edited one as its patch. `/get` emits one
-  `{ "<LocalDateTime>": { "excluded": true } }` per stored
-  exclusion, keyed in the event's zone (midnight for all-day), which is
-  what the client reads, and one PatchObject per edited instance (the per-slot override every calendar listener
-  shares, `src/recurrence/overrides.rs`), keyed by the slot's generated
-  wall clock and naming only what the edit set, each with its
-  effective value: `start`, `duration` (only when the edit pinned the
-  end), `title`, `description`, `locations`, `alerts`, the whole
-  `participants` for a replaced list, or
-  `participants/<id>/participationStatus` for one answer. Every
-  property the patch does not name follows the master, as the store
-  does. `/set` reads every key first (an existing instance by any of
-  its wall-clock keys; otherwise a new one, which must be a whole
-  second, midnight for an all-day series, and a wall clock the zone
-  shows - a gap reading is refused - at or after the start), then sets
-  that instance's state from the value: `null` clears its inclusion,
-  exclusion and edit; `{}` or `{"excluded": false}` includes it (kept
-  even when the rule also generates it, so the map reads back
-  unchanged; served back as `{}`); `{"excluded": true}` excludes an
-  instance the series holds and keeps any inclusion (`excluded: true`
-  beside another property is refused); any other nonempty PatchObject
-  with the properties above edits it (`"excluded": false` may stand
-  beside it), including it when the rule does not generate that key
-  (RFC 8984 4.3.5). A supplied `recurrenceOverrides` object replaces
-  the whole map, and `null` clears it; since a map cannot spell an
-  excluded inclusion, a supplied `{"excluded": true}` keeps the
-  inclusion the event served under that same key (a fresh map cannot
-  exclude an inclusion it never made). On update, a
-  `recurrenceOverrides/<key>` path replaces one entry and a null path
-  value removes that entry. Within the entry, null descriptions,
-  locations, participants and alerts explicitly clear the occurrence's
-  corresponding value. A `recurrenceRules` patch replaces only the
-  rule (`null` and `[]` both remove it); a write that reshapes the
-  series drops each edit and exclusion of a slot it no longer
-  generates, and a series left with no rule and no inclusion keeps
-  none. A patch that moves the zone or flips all-day re-reads every
-  inclusion, exclusion and edit by the local key the client last saw;
-  an inclusion that cannot be re-read (a gap, before the start), two
-  inclusions or edits landing on one instance, or an edit landing on
-  an exclusion refuse the write (send the whole map to drop such
-  entries in the same request). A key cannot tell the two sides of a
-  fold apart, so an inclusion on a fold's second side is refused on
-  every surface. `CalendarEvent/query`'s `text` is a
-  series test: it searches the master and every edited instance, apart
-  from the time range.
-- `ParticipantIdentity/get` (JMAP Calendars) - the client's RSVP asks it
-  for the account's scheduling addresses and answers as the
-  participant whose `calendarAddress` matches one. Each account has
-  one identity, `{ id: "participant-<accountId>", name, calendarAddress:
-  "mailto:<account name>", isDefault: true }`, scoped to the request's
-  `accountId`; read only.
+For a scheduled submission, include a parameter in
+`envelope.mailFrom.parameters`, for example `{"HOLDFOR":"3600"}`.
 
-### Durations
+| Parameter | `sendAt` | `undoStatus` |
+|---|---|---|
+| None or `holdfor: "0"` | Email's `receivedAt` | `final` |
+| `holdfor`, positive whole seconds up to 31536000 | `receivedAt` plus the interval | `pending` |
+| `holduntil`, RFC 3339 timestamp | Supplied instant | `pending` |
 
-A timed event's `duration` is read and written as RFC 8984 applies
-it: the whole days are added to the start's WRITTEN wall clock in the
-event's zone (the target resolved with the earlier offset of a fold
-and past a gap), then the exact time. So `P1D` from noon the day
-before a spring-forward ends at noon (23 elapsed hours) and `PT24H` at
-13:00, and `P1D` from 02:30 on the spring-forward day itself ends at
-02:30 the next day. With no days the exact time is added to the stored
-start instant, so a start on a fold's second side keeps that side.
+Names ignore ASCII case. Invalid values, using both parameters or
+repeating one with different case gives `invalidProperties` naming
+`envelope`. Pending submissions remain pending even past the release
+time. The only supported change is `{"undoStatus":"canceled"}`.
+Canceling an already canceled submission succeeds unchanged. A final
+one gives `cannotUnsend`. Other changes give `invalidProperties`.
+Destroy removes the submission only. Unknown ids give `notFound`.
+To reschedule, cancel and submit a replacement.
 
-A `start` on the second side of a DST fold cannot be served as that
-side: `start` is a LocalDateTime read in the named `timeZone`, and the
-two sides show the same digits, which RFC 8984 resolves to the earlier
-instant. The mock keeps the event's named zone and serves those digits,
-so such a start reads back early by the fold's offset change. No JMAP write creates one (a
-written `start` resolves to the earlier side); it arrives from an
-authored fixture or another protocol's write. This is an accepted wire
-limitation (the named zone is kept, never swapped for UTC). An END on
-the second side is exact on the wire when the start is served
-faithfully, since it is served as `start` plus `duration`; beside a
-second-side start that already reads early, the end can read early
-with it by the fold's offset change (an exact duration carries the
-shift, a whole-day one counted from the same written clock does not).
+### Submission success actions
 
-The duration is kept as written (`Event.duration`): `/get` serves it
-back unchanged (`PT24H` stays `PT24H`, `P1W` reads `P7D`), and every
-occurrence of a series ends by it, its days counted from that
-occurrence's own wall clock. An event whose end was written as an
-instant (Graph, Google, CalDAV `DTEND`, a fixture `end`) reads back as
-the exact span, `PT26H` rather than a nominal `P1DT1H`, since its
-occurrences follow the exact span; an all-day event as its day count.
-A start-only patch keeps a written duration and moves the end with
-it.
+Supply `onSuccessUpdateEmail` as a map of patches and
+`onSuccessDestroyEmail` as an array of strings. Omission and null
+are allowed. Invalid argument shapes give method-level
+`invalidArguments` before writes. Use `#<creationId>` for a submission
+create or the literal submission id for an update or destroy. Keys
+without a matching successful operation are ignored with a warning
+on stderr.
 
-A timed `start` written in a DST gap is stored at the resolved
-instant, but the written clock is kept (`Event.written_start`): `/get`
-serves `start` as written, and the series recurs at the written clock
-(02:30 on the following Sundays, not 03:30).
+The server judges all submission operations against the starting
+state, then runs the requested email actions together. A held send
+therefore files immediately if requested. Canceling does not undo it.
+For each email a destroy wins over patches. Otherwise all patches
+apply in key order or none apply. A non-object patch gives
+`invalidPatch` on the email.
 
-### Calendar validation
-
-- On `CalendarEvent/set` the mock
-  accepts ONLY that form for a timed `start` (normalised fraction
-  kept; a `Z` / offset / jiff-superset shape is per-item
-  `invalidProperties`), and a `recurrenceRules` `until` must be a
-  whole-second LocalDateTime - a fraction, another shape or `null`
-  is `invalidProperties` naming `recurrenceRules`, since the stored
-  RRULE `UNTIL` has no fraction and dropping it would make the series
-  endless.
-- `CalendarEvent/set` accepts durations in weeks, days, hours,
-  minutes, and seconds. Years and calendar months are rejected with
-  `invalidProperties`. Seconds may have a nonzero fraction of up to
-  nine digits with no trailing zero. A negative duration and a leading
-  sign other than `+` are refused, and an all-day event takes only a
-  positive whole number of days. Timed events retain fractional
-  starts and durations on reads and when a patch moves the start.
-
-## Headers, transport, status codes
-
-- `POST /jmap/api` with `Content-Type: application/json` and a body
-  shaped per RFC 8620 §3.3 (`{"using": [...], "methodCalls": [[name,
-  args, callId], ...]}`).
-- Response is `{"methodResponses": [[name, result, callId], ...],
-  "sessionState": "<string>"}`.
-- `sessionState` (every API response) and the session resource's
-  `state` are the SAME token, `routes::session_state`: FNV-1a 64 over
-  the canonical session document (projected for the fixture primary,
-  base URL blanked), spelled `sess-<16 hex>`. Per RFC 8620 §2 / §3.4 it
-  names the Session object, so it moves only when the session content
-  does (an account added, a calendar / contacts capability flipping),
-  never on a mail / calendar / contacts mutation. It is NOT the
-  per-account data state (`{seed}.{N}`).
-  The WebSocket push channel carries only
-  `StateChange` frames, which have no `sessionState`.
-- Routed JMAP method results and method errors are returned in the API response envelope.
-- The session URL accepts `GET` and returns `application/json`.
-
-## Process contract
-
-The readiness sentinel (`JMAP <port>` line), and fixture selection are
-documented in `docs/orchestration.md`.
+If either argument is non-null, check the implicit `Email/set` after
+the submission response under the same call id. It has its own email
+state pair and reports each affected email once. A missing email gives
+`notFound` in `notUpdated` or `notDestroyed`. A failed action leaves the
+successful submission intact. `EmailSubmission/changes` returns
+`unknownMethod`.

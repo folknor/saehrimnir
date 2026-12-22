@@ -1,120 +1,104 @@
-# Account discovery mock protocol contract
+# Account discovery
 
-All three fixture-backed discovery routes are unauthenticated and share the JMAP listener.
+Point the client's discovery requests at the JMAP HTTP base from the
+[readiness file](../orchestration.md). Put the domain or issuer path
+in the URL **path**. All three endpoints are public even with OAuth
+enforcement enabled. For Exchange Autodiscover, see [EWS](ews.md).
 
-## URL shape
+| GET path | Fixture document | Default Content-Type |
+|---|---|---|
+| `/{prefix}/.well-known/webfinger` | `webfinger` | `application/jrd+json` |
+| `/{prefix}/.well-known/openid-configuration` | `oidc` | `application/json` |
+| `/{prefix}/mail/config-v1.1.xml` | `autoconfig` | `application/xml` |
 
-The request path includes a fixture-defined prefix, which can contain multiple segments.
+## Follow an issuer from WebFinger
 
-| Stage             | Request path                                              | Handler                          |
-|-------------------|-----------------------------------------------------------|----------------------------------|
-| WebFinger         | `GET /{prefix}/.well-known/webfinger?resource=...&rel=...`| `discovery::webfinger`           |
-| OIDC discovery    | `GET /{prefix}/.well-known/openid-configuration`          | `discovery::openid_configuration`|
-| Autoconfig (XML)  | `GET /{prefix}/mail/config-v1.1.xml`                      | `discovery::autoconfig`          |
+With `fixtures/discovery-small.toml` or `fixtures/discovery-small.lua`,
+try the following sequence.
 
-Paths that do not end in a known suffix are a plain 404, and the
-discovery routes do not shadow the JMAP routes (`/jmap/session`,
-`/.well-known/jmap`, ...). A known suffix with no matching prefix or
-doc is 404 (JSON body, or `<error>` XML for autoconfig).
+1. Send `GET /corp.test/.well-known/webfinger?resource=acct%3Auser%40corp.test`.
+   The JSON response has `subject` equal to `acct:user@corp.test` and a
+   `links` array. The issuer link's `href` is the live JMAP base followed
+   by `/idp/realms/corp`.
+2. Append `/.well-known/openid-configuration` to that href and fetch it.
+   For direct discovery without WebFinger, the fixture also serves
+   `/corp.test/.well-known/openid-configuration`.
+3. Use the returned `token_endpoint` to [exchange a synthetic code](oauth.md).
+   Advertising an authorization endpoint or PKCE method creates no
+   interactive login flow. The mock has no `/oauth/authorize` handler.
+
+WebFinger echoes the decoded `resource` without checking for a matching
+account. Omit it to get `acct:unknown@{prefix}`. Omit `rel` to get all
+links in fixture order, or supply a single `rel` to keep exact matches
+only. No match gives HTTP 200 with `links: []`. Repeating either
+`rel` or `resource` gives HTTP 400 before discovery logging.
 
 ## Fixture format
 
-A single `[discovery."<prefix>"]` table per path-prefix, with three
-optional nested docs. The prefix is the URL segment(s) between the
-listener root and the well-known suffix - typically the bare
-domain (`corp.test`) for the direct stages, or a sub-path
-(`idp/realms/corp`) for the chained OIDC issuer the WebFinger
-response points at. Prefixes are stored as opaque strings; the
-runtime does a flat compare against the URL-derived prefix and
-neither the loader nor the route handler cares whether a given
-prefix "looks like" a domain.
+Add any combination of the three documents under a prefix. Prefixes are
+case-sensitive, may contain multiple segments and must be nonempty
+without leading or trailing slashes. Quote dotted keys in TOML.
 
 ```toml
-# WebFinger at the bare domain, advertising the chained OIDC issuer.
 [discovery."corp.test".webfinger]
 links = [
   { rel = "http://openid.net/specs/connect/1.0/issuer", href = "/idp/realms/corp" },
 ]
 
-# OIDC discovery at the chained issuer path.
 [discovery."idp/realms/corp".oidc]
 issuer = "/idp/realms/corp"
 authorization_endpoint = "/oauth/authorize"
 token_endpoint = "/oauth/token"
-userinfo_endpoint = "/oauth/userinfo"   # optional
+userinfo_endpoint = "/oauth/userinfo"
 scopes_supported = ["openid", "email", "profile", "offline_access"]
 code_challenge_methods_supported = ["S256"]
 token_endpoint_auth_methods_supported = ["none"]
 
-# Mozilla autoconfig XML.
 [discovery."corp.test".autoconfig]
-raw_body = "<?xml ...?>\n<clientConfig version=\"1.1\">...</clientConfig>"
-raw_content_type = "application/xml"  # optional
+raw_body = """
+<clientConfig version="1.1">
+  <oAuth2><issuer>${BASE}/idp/realms/corp</issuer></oAuth2>
+</clientConfig>
+"""
 ```
 
-`issuer`, `authorization_endpoint`, `token_endpoint`,
-`userinfo_endpoint` (if present) and every WebFinger `links[].href`
-accept either an absolute URL
-(`http://...` / `https://...`) or a path-relative string starting
-with `/`. Path-relative values are prefixed with the live listener
-base URL at emit time so fixtures stay free of bound-port coupling.
-Absolute URLs are served verbatim, including their scheme.
+- Each WebFinger link needs `rel` and `href`. The default list is empty.
+- OIDC requires `issuer`, `authorization_endpoint` and `token_endpoint`,
+  even with a raw body. An omitted `userinfo_endpoint` stays absent.
+  The three optional lists above default to empty arrays in the response.
+  Set the userinfo claim `iss` separately with `[oauth] issuer`.
+- In generated documents, `http://` and `https://` URLs pass through
+  unchanged. Other endpoint, issuer and href values resolve from the
+  listener root, with or without a leading slash.
+- Autoconfig requires `raw_body`. Every `${BASE}` in that XML expands
+  to the JMAP base. Supply IMAP and SMTP hostnames and ports yourself.
+  See the full example in `fixtures/discovery-small.toml`. The mock does
+  no DNS or MX simulation. Port probes reach the actual listeners.
 
-${BASE}` substring substitution applies inside the autoconfig
-`raw_body` only. IMAP / SMTP host:port in the XML are hand-authored;
-the mock does not emit them.
-
-### Negative-test escape hatches
-
-| Field                        | Purpose                                                                                  |
-|------------------------------|------------------------------------------------------------------------------------------|
-| `webfinger.raw_body`         | Serves the literal string instead of computing a JRD. Drives the malformed-JSON path.    |
-| `webfinger.raw_content_type` | Overrides the default `application/jrd+json`. |
-| `oidc.raw_body`              | Same for the OIDC discovery doc. Drives the malformed-JSON path.                         |
-| `oidc.raw_content_type`      | Overrides `application/json`.                                                            |
-| `autoconfig.raw_content_type`| Overrides the default `application/xml`.                                                 |
-
-The loader does NOT enforce OIDC's issuer-self-claim
-(`issuer == request_url - "/.well-known/openid-configuration"`) -
-so a fixture can stage `prefix = "wrong-issuer.test"` with
-`oidc.issuer = "/something-else"` and the route serves the
-mismatch verbatim.
-
-## Lua surface
+In Lua use the same fields in one `discovery` call per prefix, with at
+least one document. Use different prefixes to stage different responses.
+There is no discovery callback.
 
 ```lua
 discovery({
-  prefix = "corp.test",
-  webfinger = {
-    links = {
-      { rel = "http://openid.net/specs/connect/1.0/issuer", href = "/idp/realms/corp" },
-    },
-  },
-  oidc = { ... },        -- optional
-  autoconfig = { ... },  -- optional
+  prefix = "malformed.test",
+  webfinger = { raw_body = "{", raw_content_type = "text/plain" },
 })
 ```
 
-Calling `discovery` twice with the same prefix is rejected. At
-least one of `webfinger` / `oidc` / `autoconfig` must be present.
+## Failure cases and request log
 
-No reactive `on(...)` callback surface for discovery: the cascade
-runs once at account setup and is not re-entered mid-test, so
-static per-fixture variants cover every negative case worth
-authoring.
+Use `raw_content_type` on any document to override its media type.
+WebFinger and OIDC also accept `raw_body` to return literal text with
+HTTP 200, bypassing generation, URL expansion and WebFinger filtering.
+For a well-formed document with the wrong issuer, set `oidc.issuer` to
+a different path. The server does not check it against the request URL.
 
-## Request log
-
-Every discovery response appends one `RequestEntry` with
-`protocol = "discovery"` and `command = "webfinger" |
-"openid-configuration" | "autoconfig"`. `detail` carries
-`prefix` always, and `resource` / `rel` when present on the
-WebFinger query string. `connection_id` rules are in
-`docs/request-log.md`.
-
-## What sæhrimnir intentionally does NOT do
-
-- No DNS / MX simulation.
-- No port-probe simulation: the bound listener ports answer a probe
-  themselves.
-- No IMAP / SMTP host:port emission in the autoconfig XML.
+Look for `protocol = "discovery"` in [the request log](../request-log.md).
+Commands are `webfinger`, `openid-configuration` and `autoconfig`.
+`detail` includes `prefix` and any supplied `resource` and `rel`.
+A recognised path with a missing prefix entry or document still logs
+the attempt and returns 404 with JSON (`error: "not_found"`, `detail`)
+or an XML `<error>` for autoconfig. A bare suffix without a prefix or
+an otherwise unhandled GET path returns plain 404 without a discovery
+row. Dedicated routes such as `/.well-known/jmap` still work.

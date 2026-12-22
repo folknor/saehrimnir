@@ -419,47 +419,19 @@ pub fn email_submission_set(
     created: &mut CreatedIds,
 ) -> Result<(Value, Option<Value>), Value> {
     let account_id = require_account(fixture, args)?.to_string();
-    for key in ["create", "update", "onSuccessUpdateEmail"] {
-        if !args.get(key).is_none_or(|v| v.is_null() || v.is_object()) {
-            return Err(invalid_arguments(&format!(
-                "{key} must be an object or null"
-            )));
-        }
-    }
-    if !args
-        .get("ifInState")
-        .is_none_or(|v| v.is_null() || v.is_string())
-    {
-        return Err(invalid_arguments("ifInState must be a string or null"));
-    }
-    let object_arg = |key: &str| {
-        args.get(key)
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_default()
-    };
-    let creates = object_arg("create");
-    let updates = object_arg("update");
-    let on_success_update = object_arg("onSuccessUpdateEmail");
-    let destroys = parse_destroy_ids(args, "destroy")?;
+    let on_success_update = crate::jmap::object_argument(args, "onSuccessUpdateEmail")?;
     let on_success_destroy = parse_destroy_ids(args, "onSuccessDestroyEmail")?;
-
     let old_state = state(fixture, &account_id);
-    if let Some(expected) = args.get("ifInState").and_then(Value::as_str)
-        && expected != old_state
-    {
-        return Err(json!({
-            "type": "stateMismatch",
-            "description": format!(
-                "ifInState {expected:?} does not match current state {old_state:?}"
-            ),
-        }));
-    }
+    let crate::jmap::SetArguments {
+        creates,
+        updates,
+        destroys,
+    } = crate::jmap::set_arguments(args, &old_state)?;
 
     // Phase 1: judge everything against the unchanged fixture.
     let mut not_created = Map::new();
     let mut planned: Vec<PlannedCreate> = Vec::new();
-    for (create_id, sub) in &creates {
+    for (create_id, sub) in creates {
         match plan_create(fixture, &account_id, sub, prior, created) {
             Ok(plan) => planned.push(PlannedCreate {
                 create_id: create_id.clone(),
@@ -479,7 +451,7 @@ pub fn email_submission_set(
     let mut not_updated = Map::new();
     let mut cancels: Vec<String> = Vec::new();
     let mut updated_ids: Vec<String> = Vec::new();
-    for (id, patch) in &updates {
+    for (id, patch) in updates {
         let Some(row) = rows.iter().find(|r| &r.id == id) else {
             not_updated.insert(id.clone(), set_error("notFound", "no such submission"));
             continue;
@@ -570,7 +542,7 @@ pub fn email_submission_set(
         &account_id,
         created,
         &targets,
-        &on_success_update,
+        on_success_update,
         &on_success_destroy,
         args,
     );

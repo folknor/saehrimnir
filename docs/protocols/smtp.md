@@ -1,95 +1,101 @@
-# SMTP mock protocol contract
+# SMTP
 
-The SMTP wire contract for the mock.
+Point the client at the SMTP address in the [readiness file](../orchestration.md).
+The server captures submissions locally. By default it neither delivers to
+recipients nor files a Sent copy. To check what arrived, use
+`GET /test/smtp/submissions` on the JMAP listener or read the
+[submission spool](#submission-spool).
 
-## Connection lifecycle
+## Send a message
 
-- The mock greets with `220 saehrimnir ESMTP ready\r\n`.
-- By default the listener serves plaintext and offers STARTTLS in the EHLO
-  capability list until the upgrade. The certificate is the per-process
-  self-signed one every TLS listener shares; a client either trusts the
-  PEM the mock writes beside the readiness file or skips verification
-  (see `docs/orchestration.md`).
-- With [`smtp.implicit_tls = true`](#fixture-controls) the same listener
-  negotiates TLS before sending the greeting.
+The server greets with `220 saehrimnir ESMTP ready`. Here is a minimal
+plaintext transaction. Send each line with CRLF and wait for each
+command's reply. After `DATA`, wait for `354` before sending headers,
+the blank line, body and final dot.
+
+```text
+EHLO client.test
+MAIL FROM:<sender@example.com> SIZE=100
+RCPT TO:<reader@example.com>
+DATA
+From: sender@example.com
+To: reader@example.com
+Message-ID: <one@example.com>
+Subject: Test
+
+Hello
+.
+QUIT
+```
+
+Expect `250` for EHLO, MAIL and each RCPT, `250 OK queued` after the
+terminator and `221 saehrimnir bye` on QUIT. The captured sender is
+`sender@example.com`, `from_params` is `{"SIZE":"100"}` and the single
+recipient comes from RCPT, independently of the To header.
+
+- Verbs are case-insensitive. MAIL requires EHLO or HELO, RCPT requires
+  MAIL, and DATA requires MAIL and at least one RCPT. A sequence error
+  gets `503`.
+- A successful new MAIL replaces the envelope, clearing old recipients.
+  EHLO, HELO, RSET (`250`) and completing DATA also clear the envelope.
+  You can send another message on the same connection. NOOP returns
+  `250` without changing it.
+- Unknown and empty commands get `500`. VRFY, EXPN and HELP get `502`.
+
+## TLS and capabilities
+
+The default listener starts in plaintext. Send STARTTLS after EHLO,
+wait for `220 Ready to start TLS`, negotiate TLS and send EHLO again
+before MAIL. Authenticate after the upgrade. A second STARTTLS gets
+`503`. The upgrade clears the greeting, envelope and AUTH mechanism
+and resets the account to the fixture primary. To submit as another
+account, select it with AUTH over TLS.
+
+Trust the self-signed PEM beside the readiness file. For TLS before
+the greeting, set [`smtp.implicit_tls`](#fixture-controls).
+
+By default HELO and EHLO both return a multiline reply. The first line
+is `250-saehrimnir greets you`. Extensions follow in this order, with
+`250-` on continuation lines and `250 ` on the last.
+
+| Extension | Behaviour |
+|---|---|
+| `SIZE 268435456` | Advisory 256 MiB. The server buffers the message and never checks the declared size. |
+| `8BITMIME` | DATA preserves non-UTF-8 bytes. |
+| `FUTURERELEASE 999999999 9999-12-31T23:59:59Z` | Captures HOLDFOR or HOLDUNTIL in `from_params` immediately. No scheduling or limit checks. |
+| `STARTTLS` | Only before TLS. |
+| `AUTH PLAIN LOGIN XOAUTH2` | OAUTHBEARER also works. |
+
+CHUNKING / BDAT, BURL, DSN and PIPELINING are outside the advertised
+set. Use DATA for the body. NOTIFY and ORCPT are captured but the mock
+never emits a DSN.
 
 ## Authentication
 
-- Every credential succeeds (no validation), but the SASL response is
-  parsed and matched against the fixture's declared `[[account]]`s. A
-  match binds the connection to that account; the resulting
-  `Submission` is tagged with the resolved `account_id` (exposed via
-  `GET /test/smtp/submissions`). An unrecognised credential (or no
-  AUTH at all) leaves the submission on the primary account. Parsing
-  rules:
-  - **PLAIN**: base64 of `\0user\0pass`. `user` matched case-
-    insensitively against `account.name`.
-  - **LOGIN**: the single continuation line is treated as the
-    username; the second `Password:` round-trip isn't modelled.
-  - **XOAUTH2 / OAUTHBEARER**: scan the `\x01`-separated blob
-    for `auth=Bearer <token>` (looked up in the OAuth
-    `TokenStore` shared with the Google-family listeners); on
-    no bearer match, fall back to the `user=` field. A token
-    bound to an account the fixture does not declare is no match
-    (`oauth::declared_account_for_token`, the rule every listener
-    shares).
-- Lua fixtures can inject AUTH-time failures via
-  `on("smtp", "AUTH", fn)`. The hook fires after the SASL
-  response is read but before the connection binds an account;
-  `req.payload` carries the mechanism name so the script can
-  reject selectively (e.g. fail XOAUTH2 while letting PLAIN
-  pass). Returning `{ status = "535", message = "..." }`
-  emits `535 ...\r\n` instead of `235 authentication accepted`
-  and leaves the connection unauthenticated. The decoded SASL
-  response itself is deliberately NOT exposed to callbacks
-  (credentials).
+AUTH is optional even under [OAuth enforcement](oauth.md). Send
+`AUTH <mechanism> <base64-response>` or omit the response and answer
+the single `334 ` challenge. Supported mechanisms get
+`235 authentication accepted` by default, even if decoding fails.
+A missing mechanism gets `501`, an unsupported one `504`. Replying
+`*` to the challenge cancels with `501`.
 
-## EHLO / capabilities
+The account starts at the fixture primary. AUTH selects the account
+recorded in `account_id` and used for [Sent filing](#filing-into-sent-opt-in).
+Usernames are trimmed and matched against `account.name` ignoring
+ASCII case.
 
-- Capabilities the mock advertises by default:
-  - `SIZE 268435456` (256 MiB) is advisory.
-  - `8BITMIME`.
-  - `AUTH PLAIN LOGIN XOAUTH2`. `AUTH OAUTHBEARER` is also accepted.
-  - `FUTURERELEASE 999999999 9999-12-31T23:59:59Z` advertises fixed
-    interval and UTC date limits for scheduled-send tests. The mock
-    records `HOLDFOR` or `HOLDUNTIL` in the submission's
-    `from_params` as soon as DATA completes. The limits are advisory
-    and the submission log is available immediately.
-  - `STARTTLS` - before the upgrade only (see "Connection lifecycle").
-- Not advertised by default: `CHUNKING`, `BURL`, `DSN`, `PIPELINING`.
+| Mechanism | Decoded response |
+|---|---|
+| PLAIN | `authzid\0user\0pass` with an optional empty authzid. The middle field selects the user. |
+| LOGIN | Username alone. There is no second password prompt. |
+| XOAUTH2, OAUTHBEARER | An active access token in `auth=Bearer <token>` or `auth=bearer <token>` takes precedence. Otherwise the server looks for `user=...` or `n,a=<user>,` among the `\x01`-separated fields. |
 
-## Submission flow
+An unmatched response leaves the current account unchanged, including
+on repeated AUTH. Immediately after STARTTLS that account is the primary.
+The request log records the mechanism and omits the initial response
+and continuation. To simulate denial, override AUTH in Lua.
 
-A submission transaction follows this sequence.
-
-1. Greeting (`220`) on connect.
-2. EHLO returns the capability list.
-3. Optional AUTH `<mechanism>` `<base64-creds>` (mock returns `235 OK`).
-4. MAIL FROM:`<sender@x>` (mock returns `250 OK`).
-5. RCPT TO:`<r1@x>` repeated per recipient (mock returns `250 OK`).
-6. DATA -> mock returns `354 send data` -> client streams the RFC
-   822 message terminated by `\r\n.\r\n` -> mock returns `250 OK
-   queued`.
-7. QUIT -> mock returns `221 bye` and closes.
-
-After DATA completes the envelope is cleared and the
-same connection may run another `MAIL FROM` ... `DATA` transaction; each
-becomes its own submission. `RSET` (`250`) clears the envelope and
-`NOOP` answers `250`.
-
-Recipients are the addresses supplied in RCPT TO commands.
-
-## Response codes
-
-- `220` connection greeting.
-- `250` EHLO and per-step success.
-- `235` AUTH success.
-- `354` DATA prompt.
-- `221` QUIT goodbye.
-
-The mock emits `500` (unknown or empty command), `501`, `502`
-(`VRFY` / `EXPN` / `HELP`) and `503` on protocol violations (`501` for a refused path or
-parameter, see "What the mock must capture").
+## Invalid input
 
 A command line containing invalid UTF-8 gets `501 command line is not valid
 UTF-8`. The server logs `INVALID_COMMAND` with `detail.reason` set to
@@ -102,248 +108,184 @@ log records the AUTH command with its mechanism and skips the continuation.
 
 ## Fault injection (Lua hooks)
 
-Lua fixtures register `on("smtp", <command>, fn)` for `AUTH`, `MAIL`,
-`RCPT`, `DATA` and `DATA_END`. `DATA` fires before the `354` prompt,
-with nothing read; `DATA_END` fires after the payload's terminating
-`.` and before the final reply, the one point where a client has
-handed the message over but cannot yet know whether it was taken.
-`DATA_END`'s `req.payload` is the message's `Message-ID` without angle
-brackets (empty when it has none); `req.call_index` counts attempts, so
-a script can fault a first send and let a resend through.
+Use `on("smtp", command, fn)` with these uppercase command names.
+`req.call_index` counts calls to that hook across connections starting
+at 1. A fixture can distinguish an initial attempt from a retry.
 
-A callback returns one of:
+| Hook | When it runs | `req.payload` |
+|---|---|---|
+| `AUTH` | After the response, before selecting the account | Uppercase mechanism only |
+| `MAIL`, `RCPT` | After sequence and FROM: or TO: checks, before path parsing | Trimmed argument after the colon, including brackets and parameters |
+| `DATA` | Before the 354 prompt | Empty string |
+| `DATA_END` | After the terminator, before acceptance and the final reply | Message-ID without angle brackets or an empty string |
 
-- `nil`: the default response.
-- `{ status = "<code>", message = "..." }`: reply `<code> <message>`
-  instead (a non-numeric status becomes `550`). At `DATA_END` the
-  submission is logged iff the code is 2xx, so what the client is told
-  and what `GET /test/smtp/submissions` holds never disagree.
-- `{ action = "drop", record = <bool> }`: send nothing and close the
-  connection. At `DATA_END` this is the ambiguous ending:
-  `record = true` (the default) logs the submission, so the message
-  counts as received; `record = false` loses it. At the earlier hooks
-  nothing was read, so nothing is logged whatever `record` says.
+For example, accept the first message and disconnect before the client
+can tell whether it arrived. A retry goes through normally and may
+produce a duplicate.
+
+```lua
+on("smtp", "DATA_END", function(req)
+  if req.call_index == 1 then
+    return { action = "drop", record = true }
+  end
+end)
+```
+
+The hook can return three kinds of result.
+
+- `nil` continues normal handling.
+- `{ status = "535", message = "denied" }` sends a custom reply.
+  A non-numeric status becomes 550. At DATA_END only a 2xx reply
+  accepts the submission. Earlier hooks replace the whole command
+  even for a success reply. An AUTH override leaves any previous
+  binding intact.
+- `{ action = "drop", record = true }` closes without replying.
+  At DATA_END the default `record = true` accepts the message.
+  Set it to false to simulate message loss. Earlier hooks have no
+  completed message to record.
 
 A callback execution failure or malformed return (such as an unknown
 `action` or a non-boolean `record` on a drop) returns `454` at `AUTH`
 or `451` at the other hooks. At `DATA_END` the attempt is refused and
 no submission is accepted. See [Lua callback execution failures](../fixture-format.md#lua-callback-execution-failures).
 
-A stalled final reply is `wait(ms)` inside the `DATA_END` callback,
-before it returns: the reply (or the drop) goes out after the delay, so
-a client with a shorter deadline gives up first and sees the same
-ambiguity. `wait` blocks the Lua dispatcher for its duration (see the
-fixture-format reference), so other connections' hooks queue behind it.
+To stall the final reply, call `wait(ms)` inside the DATA_END hook.
+A client with a shorter deadline may time out before the reply or
+disconnect. Other connections' [Lua hooks](../lua.md) queue behind
+the wait.
 
-## What the mock must capture
+## Envelope and DATA capture
 
-For tests to verify:
+Use exactly one space after MAIL or RCPT, no space after FROM: or TO:,
+and one space before each parameter. Trailing spaces and tabs are
+tolerated. A malformed argument gets `501` without changing the envelope.
+If path or parameter parsing fails, the reply names the command and
+says `path` or `extension parameter` with a reason, without echoing input.
 
-- Sender and recipient addresses, as `from` and `recipients`: the
-  mailbox each `MAIL FROM` / `RCPT TO` path names, spelled as sent
-  (quoting, escapes, case and UTF-8 kept, nothing canonicalised) but
-  without the path's angle brackets, its obsolete source route
-  (`<@a,@b:user@x>` is captured as `user@x`) or its extension
-  parameters. `MAIL FROM:<x@y> SIZE=5` is captured as `from: "x@y"`;
-  the null reverse path `MAIL FROM:<>` as `from: ""` (a mailbox is never
-  empty, so `""` means that and only that, the spelling RFC 8621 gives
-  a JMAP envelope's null reverse path); the domainless
-  `RCPT TO:<Postmaster>` as `"Postmaster"`, spelled as sent.
-- The argument grammar is RFC 5321 4.1.2 / 4.1.3, parsed component by
-  component, separators included (`src/smtp_path.rs` for the path; the
-  `Mailbox` inside it is the one mailbox grammar in `src/addr_spec.rs`
-  that JMAP identity coverage, the JMAP envelope angle-bracket check and
-  fixture account names also parse with): the path starts
-  right after the colon (`MAIL FROM:<x@y>`, no space), and each
-  parameter is preceded by exactly one space; trailing spaces and tabs
-  at the end of the line are tolerated. The client under test emits
-  exactly this form, so anything looser would only hide a regression in
-  it. An argument that reaches the parser (the command is in sequence
-  and no Lua hook replied in its place) and is refused gets
-  `501 malformed MAIL FROM path: <reason>` (or `RCPT TO`) for its path,
-  `501 malformed MAIL FROM extension parameter: <reason>` for a
-  parameter, and neither changes the envelope. The reason is fixed
-  ASCII text; nothing from the client is echoed. Refused paths include a path without angle
-  brackets, an empty forward path `RCPT TO:<>`, text directly after the
-  closing `>`, and a mailbox, route or address literal the grammar does
-  not produce (IPv4 and IPv6 literals by RFC 5321's own grammar, not a
-  platform address parser). Refused parameters: a keyword that is not
-  RFC 5321 `esmtp-keyword` (letters, digits, `-`, not leading), and a
-  value that is empty (`KEY=`) or holds `=`, an ASCII space or an ASCII
-  control character. Deliberately lenient: a non-ASCII character counts as a
-  letter in a local part, a domain label and a parameter value
-  (RFC 6531; `SMTPUTF8` is not advertised or required, and IDNA
-  validity is not checked), and a general address literal's tag is not
-  checked against the IANA registry.
-- What a Lua `MAIL` / `RCPT` hook sees in `req.payload` is not this
-  capture: it is the whole argument after the colon, trimmed, angle
-  brackets and parameters included (`<x@y> SIZE=5`), because the hook
-  fires before the argument is parsed, so a script can fault a
-  malformed path too. (A line whose verb is not followed by exactly one
-  space and `FROM:` / `TO:` is refused before any hook.) The request log's `detail.args` is likewise the raw line
-  tail (see `docs/request-log.md`).
-- Extension parameters: `MAIL FROM` params land in
-  `Submission::from_params` (BTreeMap, keys upper-cased: `SIZE`,
-  `BODY`, `ENVID`, `RET`, ...); `RCPT TO` params land in
-  `Submission::rcpt_params` parallel to `recipients` (one BTreeMap
-  per recipient with `NOTIFY`, `ORCPT`, ...). Bare flags without `=`
-  are stored with empty string values. Unknown keywords are accepted
-  silently; a malformed parameter is refused as above.
-- Raw message bytes between DATA and the terminator (the full RFC
-  822 message). `Submission::parse_mime()` projects these into a
-  flat `ParsedSubmission { subject, text_bodies, html_bodies,
-  attachments }` so tests can assert without re-implementing a
-  parser.
-- Per-connection: the AUTH mechanism (`auth_mechanism`), the bound
-  `account_id`, and `received_at`; ordering across submissions is
-  `seq`.
+- Enclose paths in angle brackets. The capture preserves case, quoting,
+  escapes and UTF-8, stripping brackets and obsolete source routes.
+  For example, `<@a,@b:user@x>` becomes `user@x`. `MAIL FROM:<>` gives
+  `from: ""`. `RCPT TO:<>` fails, but `RCPT TO:<Postmaster>` works.
+- Mailboxes, routes and IPv4 / IPv6 address literals follow the SMTP
+  grammar. Non-ASCII characters are accepted in local parts, domain
+  labels and parameter values without SMTPUTF8. There is no IDNA check
+  or registry check on general address literal tags.
+- Parameter names allow ASCII letters, digits and non-leading hyphens.
+  A value after `=` must be nonempty and contain no ASCII spaces,
+  controls or further `=`. Bare flags have value `""`. Unknown
+  parameters work. Keys are uppercased and the last duplicate wins.
 
-Captured submissions are exposed to harness scripts over the JMAP
-HTTP listener as a test-only route:
+A line containing only `.\r\n` or `.\n` ends DATA. Every other line
+starting with a dot loses exactly one dot. All remaining bytes,
+including original line endings and bare CR, are preserved. Closing
+before the terminator produces no attempt, DATA_END row or submission.
 
-- `GET /test/smtp/submissions` -> JSON array of submissions in
-  acceptance order. Each entry carries `seq` (see "Submission spool"),
-  the connection-level fields (`from`, `recipients`, `from_params`,
-  `rcpt_params`, `auth_mechanism`, `account_id`, `received_at`,
-  `raw_size`, `sent_email_id` - see "Filing into Sent" below) plus an
-  optional `parsed` object derived from `Submission::parse_mime()`
-  (`subject`, `text_body_count`, `html_body_count`, `headers` as
-  `{name, value}` in document order, and an `attachments` array of
-  `{filename, content_type, size, sha256, content_id}`, where `size`
-  and `sha256` are both over the transfer-decoded bytes, best-effort
-  decoding of a malformed encoding included). Raw message bytes are
-  not serialized here; the spool's `.eml` carries them.
-- `DELETE /test/smtp/submissions` -> `204 No Content`; clears the
-  log so tests can assert "no other submission landed in this
-  window" without restarting the binary. It does not reset `seq` and
-  does not touch the spool.
+## Inspect submissions
 
-Process-scoped: a fresh sæhrimnir start is always an empty log.
-No auth or feature gate guards the route. `sent_email_id` names the Sent copy as filed; a later
-`POST /test/fixture/reset` may already have removed it.
+`GET /test/smtp/submissions` on the JMAP listener returns a JSON array
+in acceptance order across all accounts. It requires no authentication.
+Each entry contains the following fields.
+
+| Fields | Meaning |
+|---|---|
+| `seq`, `received_at`, `raw_size` | Acceptance number, wall-clock time when DATA completed and captured byte count |
+| `from`, `from_params` | Reverse path mailbox and MAIL parameter object |
+| `recipients`, `rcpt_params` | Parallel arrays in RCPT order, one parameter object per recipient |
+| `account_id`, `auth_mechanism` | Connection account and mechanism (null without AUTH) |
+| `sent_email_id` | Id of the filed copy or null |
+| `parsed` | MIME summary or null if parsing failed |
+
+`parsed` contains `subject`, `text_body_count`, `html_body_count`,
+top-level `headers` as ordered `{name, value}` objects and `attachments`.
+Each attachment includes `filename`, `content_type`, `size`, `sha256`
+and `content_id` (without angle brackets). Size and lowercase hex SHA-256
+cover transfer-decoded bytes, including best-effort decoding of malformed
+encodings. Use the spool for the actual message bytes.
+
+`DELETE /test/smtp/submissions` returns 204 and clears the array,
+leaving Sent copies alone. `POST /test/fixture/reset` clears the array
+and restores the original mailboxes. Neither resets the sequence
+number nor removes spool files.
 
 ## Submission spool
 
-For consumers that can read files but cannot make HTTP calls, every
-logged submission (the set the route holds: the default `250`, a 2xx
-`DATA_END` reply override, a `DATA_END` drop with `record = true`) is
-also written to disk:
+By default, look in `smtp/` beside the readiness file. Use
+`--smtp-spool-dir <PATH>` to move it or `--no-smtp-spool` to disable
+it. There is no spool if SMTP is omitted from `--listeners`.
 
-- `<dir>/<n>.eml` - the captured octets, byte for byte (see "Wire
-  format strictness" for what capture keeps).
-- `<dir>/<n>.json` - the same object `GET /test/smtp/submissions`
-  serves for it (one projection, `SubmissionJson`).
+**Use a dedicated directory.** Before readiness the server creates
+the directory if needed and removes all files matching `<digits>.eml`,
+`<digits>.json`, `.<digits>.eml.tmp` or `.<digits>.json.tmp` with
+at least four digits. Other names are untouched. Startup refuses
+a readiness file, TLS certificate or request log on a spool filename,
+including via symlinks. If cleanup fails partway the spool is off
+and old files may remain.
 
-`<n>` is the submission's `seq`: its 1-based acceptance order,
-zero-padded to at least four digits (`0001`, ..., `9999`, `10000`),
-never reused in the process - not by `DELETE /test/smtp/submissions`,
-not by `POST /test/fixture/reset`, neither of which removes files.
+Each accepted submission has two files with the same `seq` padded
+to at least four digits, starting at `0001`.
 
-Publication: `<n>.json` then `<n>.eml`, each written to a hidden temp
-name (`.<n>.json.tmp`) and renamed into place, both before the final
-reply goes out (or, for a recorded drop, before the close). An `.eml`
-present therefore means its pair is complete, and when capture
-succeeded (its `SUBMISSION` row names a `file`) a client told its send
-succeeded can read its pair at once. Publication can be out of
-order across concurrent connections: `0002` may appear before `0001`,
-and a `250` promises only its own transaction's pair. A reader
-enumerates the `.eml` files present, sorts numerically when order
-matters, and identifies the message it asserts on by content
-(Message-ID, recipients), never by position.
+- `0001.json` contains the object returned by the submissions endpoint.
+- `0001.eml` contains the [captured DATA bytes](#envelope-and-data-capture).
 
-Location: `smtp/` beside the readiness file by default;
-`--smtp-spool-dir <PATH>` moves it, `--no-smtp-spool` disables it, and
-an unbound SMTP listener (`--listeners`) has none. At startup, before
-the readiness sentinel, the spool claims its directory: it creates it
-and removes every entry matching its own name grammar
-(`<digits>.eml`, `<digits>.json`, `.<digits>.{eml,json}.tmp`, four or
-more digits), leaving other files alone. So when the claim succeeded (the
-startup `SPOOL` row carries no `error`) no pair from an earlier run is
-visible once readiness exists; a claim that fails partway leaves the
-directory in an unknown state and the spool off. Any other output (the
-readiness file, the TLS cert, the request log, a symlink followed to
-where it leads) on a spool name inside the spool directory is refused
-at startup, before anything is written.
+The server publishes JSON first and EML last, each by renaming a
+hidden temporary file before the final SMTP reply or recorded drop.
+Wait for the EML to know the pair is complete. Concurrent connections
+can publish out of order. Sort filenames numerically and identify
+messages by Message-ID or recipients.
 
-The spool is a best-effort mirror: it never changes an SMTP outcome.
-A directory that cannot be created or cleaned turns it off (reported
-on stderr); a failed write is reported on stderr and the reply is
-unchanged. Both are recorded in the request log, so a filesystem-only
-consumer reading `requests.jsonl` (which must itself be on and
-writable) can tell "nothing accepted" from "accepted, not captured":
+### Distinguish rejection from a spool failure
 
-- one `smtp` `SPOOL` row at startup, before readiness: `{ dir }`,
-  `{ dir, error }` (spool off) or `{ disabled: true }`;
-- every fully received DATA payload gets an `attempt` number on its
-  `DATA_END` row and exactly one terminal `SUBMISSION` row:
-  `{ attempt, outcome }` with `outcome` `"accepted"`, `"refused"`
-  (plus `code`) or `"dropped"` (`record = false`); an accepted one adds
-  `seq` and one of `file` (the stem, `"0001"`), `spool_error`, or
-  `spool: "off"`. The accepted row is written in the same step as the
-  files, after them; the others before their reply or close. A missing
-  terminal row means unknown (still in flight, or the process died),
-  never refused.
+A spool error goes to stderr and the [request log](../request-log.md)
+without changing the SMTP outcome. If reading `requests.jsonl`,
+check the startup `smtp` command `SPOOL`. Its detail has `dir` on
+success, `dir` and `error` on failure or `disabled: true` when disabled.
 
-A scripted 2xx reply at the earlier `DATA` hook is not a submission:
-nothing was read, so nothing is logged or spooled.
+For every complete payload, match the `DATA_END` row to its
+`SUBMISSION` row by `attempt`. The first records `message_id`, `size`
+and `subject`. The second gives the outcome.
+
+| `outcome` | Meaning |
+|---|---|
+| `accepted` | Includes `seq` and either `file` (stem such as `0001`), `spool_error` or `spool: "off"`. Includes recorded drops. |
+| `refused` | Includes the reply `code`. |
+| `dropped` | Disconnected with `record = false`. |
+
+A missing terminal row leaves the outcome unknown. The server may
+still be processing the attempt. An early DATA hook that skips the
+prompt never receives a payload, even if it replies with 2xx.
 
 ## Filing into Sent (opt-in)
 
-By default a submission is captured and filed in no mailbox. A fixture
-setting `[smtp] file_sent = true` (Lua `smtp({ file_sent = true })`)
-stages a provider that files its own Sent copy, as Gmail and Exchange
-do, so a client that leaves Sent filing to the provider can find the
-message after an ambiguous ending. Every submission that is logged -
-the default `250`, a 2xx reply override, and a `DATA_END` drop with
-`record = true` - is also stored as one email:
+Use `fixtures/smtp-file-sent.toml` or enable `file_sent` as shown below.
+After AUTH, each accepted submission also creates one email in the
+selected account's `role = "sent"` mailbox. This includes a DATA_END
+drop with `record = true`, so a client can check Sent after losing the
+final reply. Match `sent_email_id` to the filed email.
 
-- in the `role = "sent"` mailbox of the account the connection's
-  `AUTH` bound (the submission's `account_id`);
-- byte for byte: the captured octets (dot-stuffing reversed) are
-  projected by the same raw-delivery path as `POST /test/email`, so
-  IMAP `BODY[]`, the JMAP blob, Graph `$value` and Gmail `raw` serve
-  them unchanged;
-- keyword `$seen`, `received_at` the fixture's delivery anchor, threaded
-  by the server through `In-Reply-To` / `References`;
-- as one `email_create` transition with the usual push fan-out, so
-  every protocol's change feed and IDLE observe it.
+The copy has `$seen`, uses the fixture delivery anchor for its received
+time and can join a thread through In-Reply-To or References. It triggers
+the usual change feeds, push and IDLE. IMAP `BODY[]`, the JMAP message
+blob, Graph `$value` and Gmail `raw` serve the captured bytes unchanged.
 
-Nothing is filed for a connection that never `AUTH`-ed (there is no
-sender whose Sent it belongs in) or an account without a Sent mailbox;
-`sent_email_id` is then `null`. A refused reply or `record = false`
-drop logs nothing and files nothing.
-
-## Out of scope
-
-- CHUNKING / BDAT.
-- DSN: NOTIFY / ORCPT are captured but the mock never emits a DSN.
-- SIZE enforcement: `SIZE=` is captured, never checked.
-- PIPELINING.
-- VRFY / EXPN / HELP (`502`).
-
-## Wire format strictness
-
-- Response lines end in CRLF.
-- Casing: SMTP verbs are case-insensitive. Local parts in addresses
-  are technically case-sensitive but in practice we just round-trip
-  the bytes the client sends.
-- A multi-line reply uses `<code>-text` for each line except the
-  last, which uses `<code> text`. The EHLO reply is the only
-  multi-line response.
-- DATA terminator: a line containing only `.\r\n` ends the message
-  (`.\n` is accepted leniently). Capture is octet-exact: every byte of
-  the payload is kept as sent - each line's own ending, bare CR, bare
-  LF, non-UTF-8 - except that every line that is not the terminator and
-  starts with `.` loses that one leading `.` (RFC 5321 4.5.2; the
-  terminator is recognised first, so `..\r\n` is a data line holding
-  one dot). A peer that closes before the terminator has submitted
-  nothing: no `DATA_END` row, no attempt, no submission.
+Without successful AUTH or a Sent mailbox, capture still works and
+`sent_email_id` is null. Refusals and unrecorded drops create neither
+a submission nor a Sent copy.
 
 ## Fixture controls
 
+For example, use this TOML block to test an implicit TLS provider that
+files Sent copies. The Lua equivalent is
+`smtp({ implicit_tls = true, file_sent = true })`.
+
+```toml
+[smtp]
+implicit_tls = true
+file_sent = true
+```
+
 In `[smtp]`, set `implicit_tls = true` to negotiate TLS before the
-server greeting. Use `--smtp-port 465` or `--smtp-port 0` for an
-ephemeral port, and add `--tls-san` with the hostname the client
+server greeting. Use `--smtp-port 465` for a fixed port or `--smtp-port 0`
+for an ephemeral port. Add `--tls-san` with the hostname the client
 verifies. The port alone does not select the TLS mode.
 
 Set `ehlo_greeting` to override the first EHLO reply line's text.
@@ -357,8 +299,12 @@ An optional `[smtp.post_auth_ehlo]` rule replaces handling for the
 case-insensitive verbs in `commands`. After successful AUTH followed
 by EHLO, the server sends the ordered `replies` in one flush and closes
 the connection if `disconnect = true` (default false). Each reply is
-a complete SMTP status line without its line ending. Before the
-sequence, a matching verb uses the optional single `before` reply
+a complete SMTP status line (three digits, a space and text) without
+its line ending. Supply at least one command (ASCII letters only) and
+one reply. Greeting, extension and reply lines must be nonempty and
+contain no CR, LF or NUL.
+
+Before the sequence, a matching verb uses the optional single `before` reply
 or normal command handling when omitted. A matching override bypasses
 normal command handling, with RSET still clearing the envelope when
 the connection stays open.

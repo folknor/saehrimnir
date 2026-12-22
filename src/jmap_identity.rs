@@ -197,85 +197,38 @@ fn addresses(list: &[Address]) -> Value {
 /// `Identity/set` (RFC 8620 §5.3). Update only; see the module docs.
 pub fn identity_set(fixture: &mut Fixture, args: &Value) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?.to_string();
-    // A wrongly-typed top-level argument is `invalidArguments`, never a
-    // silently empty set that a client would read as success.
-    for (key, ok) in [
-        (
-            "ifInState",
-            args.get("ifInState")
-                .is_none_or(|v| v.is_null() || v.is_string()),
-        ),
-        (
-            "create",
-            args.get("create")
-                .is_none_or(|v| v.is_null() || v.is_object()),
-        ),
-        (
-            "update",
-            args.get("update")
-                .is_none_or(|v| v.is_null() || v.is_object()),
-        ),
-        (
-            "destroy",
-            args.get("destroy").is_none_or(|v| {
-                v.is_null() || v.as_array().is_some_and(|a| a.iter().all(Value::is_string))
-            }),
-        ),
-    ] {
-        if !ok {
-            return Err(json!({
-                "type": "invalidArguments",
-                "description": format!("{key} has the wrong type"),
-            }));
-        }
-    }
-    if let Some(if_in_state) = args.get("ifInState").and_then(Value::as_str)
-        && if_in_state != fixture.state_for(&account_id)
-    {
-        return Err(json!({
-            "type": "stateMismatch",
-            "description": format!(
-                "ifInState {if_in_state:?} does not match current state {:?}",
-                fixture.state_for(&account_id),
-            ),
-        }));
-    }
+    let crate::jmap::SetArguments {
+        creates,
+        updates,
+        destroys,
+    } = crate::jmap::set_arguments(args, fixture.state_for(&account_id))?;
 
     let mut not_created = Map::new();
-    if let Some(creates) = args.get("create").and_then(Value::as_object) {
-        for client_id in creates.keys() {
-            not_created.insert(
-                client_id.clone(),
-                set_error(
-                    "forbidden",
-                    "identities are fixed by the fixture's [[send_as]] rows; create is not supported",
-                ),
-            );
-        }
+    for client_id in creates.keys() {
+        not_created.insert(
+            client_id.clone(),
+            set_error(
+                "forbidden",
+                "identities are fixed by the fixture's [[send_as]] rows; create is not supported",
+            ),
+        );
     }
     let mut not_destroyed = Map::new();
-    if let Some(destroys) = args.get("destroy").and_then(Value::as_array) {
-        for id in destroys.iter().filter_map(Value::as_str) {
-            let err = if find(fixture, &account_id, id).is_some() {
-                set_error("forbidden", "mayDelete is false for every identity")
-            } else {
-                set_error("notFound", "no such identity")
-            };
-            not_destroyed.insert(id.to_string(), err);
-        }
+    for id in &destroys {
+        let err = if find(fixture, &account_id, id).is_some() {
+            set_error("forbidden", "mayDelete is false for every identity")
+        } else {
+            set_error("notFound", "no such identity")
+        };
+        not_destroyed.insert(id.clone(), err);
     }
 
     let mut updated_out = Map::new();
     let mut not_updated = Map::new();
     let old_state = fixture.state_for(&account_id).to_string();
-    let updates = args
-        .get("update")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
     fixture.mutate(|fix| {
         let mut diff = MutationDiff::default();
-        for (id, patch) in &updates {
+        for (id, patch) in updates {
             let Some(idx) = fix
                 .send_as
                 .iter()
