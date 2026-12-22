@@ -120,7 +120,7 @@ async fn bearer_refusals_are_classified_on_every_listener() {
     let token = shared.token_store.mint("authorization_code", "account-1");
     let refresh_like = "mock-refresh-999";
     for (name, app, method, uri) in &apps {
-        let cases: [(Option<String>, StatusCode, &str); 5] = [
+        let cases: [(Option<String>, StatusCode, &str); 6] = [
             (None, StatusCode::UNAUTHORIZED, "Bearer"),
             (
                 Some("Basic dXNlcjpwYXNz".into()),
@@ -138,6 +138,11 @@ async fn bearer_refusals_are_classified_on_every_listener() {
                 "Bearer error=\"invalid_request\"",
             ),
             (
+                Some(format!("bearer\t{token}")),
+                StatusCode::BAD_REQUEST,
+                "Bearer error=\"invalid_request\"",
+            ),
+            (
                 Some(format!("Bearer {refresh_like}")),
                 StatusCode::UNAUTHORIZED,
                 "Bearer error=\"invalid_token\"",
@@ -148,7 +153,7 @@ async fn bearer_refusals_are_classified_on_every_listener() {
             assert_eq!(resp.status(), status, "{name} {auth:?}");
             assert_eq!(challenge(&resp).as_deref(), Some(want), "{name} {auth:?}");
         }
-        for auth in [format!("Bearer {token}"), format!("bearer\t{token}")] {
+        for auth in [format!("Bearer {token}"), format!("bearer  {token}")] {
             let resp = send(app, method, uri, Some(&auth), None).await;
             // Past the gate: whatever the handler answers, it is not a
             // bearer refusal (those always carry a challenge).
@@ -316,13 +321,13 @@ async fn gmail_pubsub_publishes_only_for_mail_bearing_steps() {
 
     step(&jmap, "mail").await;
     let msgs = body_json(send(&jmap, "GET", "/test/gmail/pubsub/messages", None, None).await).await;
-    assert_eq!(msgs.as_array().unwrap().len(), 1, "mail arrival publishes");
+    assert_eq!(msgs.as_array().unwrap().len(), 2, "mail arrival publishes after registration");
 
     step(&jmap, "contact-1").await;
     let msgs = body_json(send(&jmap, "GET", "/test/gmail/pubsub/messages", None, None).await).await;
     assert_eq!(
         msgs.as_array().unwrap().len(),
-        1,
+        2,
         "a contact edit publishes nothing"
     );
 }

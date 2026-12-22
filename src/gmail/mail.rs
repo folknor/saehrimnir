@@ -220,12 +220,21 @@ async fn watch(
                 .collect()
         })
         .unwrap_or_default();
-    let history_id = state.fixture().gmail_history_id(&account_id);
-    state.shared.push.gmail_watch_set(crate::push::GmailWatch {
-        account_id,
-        topic_name,
-        label_ids,
-    });
+    // Serialize registration and its baseline notification with fixture writes.
+    let fixture = state.shared.fixture.write().expect("fixture lock poisoned");
+    let history_id = fixture.gmail_history_id(&account_id);
+    let account = fixture
+        .account(&account_id)
+        .unwrap_or_else(|| fixture.primary_account());
+    state.shared.push.gmail_watch_register(
+        crate::push::GmailWatch {
+            account_id,
+            topic_name,
+            label_ids,
+        },
+        &account.name,
+        history_id,
+    );
     ok_json(json!({
         "historyId": history_id.to_string(),
         "expiration": WATCH_EXPIRATION_MS,

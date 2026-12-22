@@ -372,6 +372,20 @@ impl PushHub {
             .insert(watch.account_id.clone(), watch);
     }
 
+    /// Register or renew a watch and publish its current history checkpoint.
+    pub(crate) fn gmail_watch_register(&self, watch: GmailWatch, email: &str, history_id: u64) {
+        let mut watches = self
+            .inner
+            .gmail_watches
+            .lock()
+            .expect("gmail_watches lock poisoned");
+        let account_id = watch.account_id.clone();
+        let subscription = watch.topic_name.replace("/topics/", "/subscriptions/");
+        watches.insert(account_id.clone(), watch);
+        let envelope = self.pubsub_envelope(email, history_id, &subscription);
+        self.publish_pubsub(envelope, &account_id);
+    }
+
     /// Clear a `users.stop`. Returns whether a watch was present.
     pub fn gmail_watch_clear(&self, account_id: &str) -> bool {
         self.inner

@@ -320,15 +320,17 @@ POST /gmail/v1/users/me/stop
 
 `watch` registers a Cloud Pub/Sub watch for the bearer's account and
 returns `{ "historyId": "<string>", "expiration": "<unix-ms-string>" }`
-(a fixed far-future expiration, so responses stay byte-stable). `stop`
+(a fixed far-future expiration, so responses stay byte-stable). Each
+successful registration or renewal immediately publishes a notification
+with the account email address and the same history checkpoint. `stop`
 cancels it with 204. The watch's `labelIds` filter is stored but not
 applied.
 
 A state advance publishes to a watching account only when that account's
 own transition carries Gmail history (a message added or deleted, or a
 label change), so a calendar-, contact- or identity-only step moves
-`historyId` but sends nothing, and every notification's follow-up
-`history.list` finds a record. The envelope is `message.data` =
+`historyId` but sends nothing. Each notification from a state advance has
+a corresponding `history.list` record. The envelope is `message.data` =
 standard-base64 of `{ "emailAddress", "historyId" }`; it lands in an
 in-memory sink and, if a push endpoint is registered, is POSTed there.
 Harness routes: `GET` / `DELETE /test/gmail/pubsub/messages`,

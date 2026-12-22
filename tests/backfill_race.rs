@@ -238,7 +238,7 @@ async fn created_is_announced_mid_walk_and_also_served_by_a_later_page() {
     // It really was announced, not just applied: one Pub/Sub envelope,
     // published while the walk was in flight.
     let msgs = published(&jmap).await;
-    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert_eq!(msgs.len(), 2, "{msgs:?}");
 
     // And the feed's content names msg-new as an addition, so a
     // consumer following the feed ingests it from that side too.
@@ -307,7 +307,7 @@ async fn late_tombstone_retracts_an_id_the_backfill_already_delivered() {
     );
 
     let msgs = published(&jmap).await;
-    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert_eq!(msgs.len(), 2, "{msgs:?}");
 
     let hist = history(&gmail_app).await;
     let deleted: Vec<&str> = hist["history"]
@@ -355,7 +355,7 @@ async fn updated_is_announced_before_the_page_that_serves_it() {
     );
 
     let msgs = published(&jmap).await;
-    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    assert_eq!(msgs.len(), 2, "{msgs:?}");
 
     // The feed reports a label change on msg-1 alone - an update, not
     // an add and not a delete. That distinction is what the consumer

@@ -213,7 +213,7 @@ async fn direct_graph_and_admin_writes_publish_in_commit_order() {
     assert!(ws.try_recv().is_err());
     assert!(idle.try_recv().is_err());
     // Only the message delivery advances Gmail history with content.
-    assert_eq!(shared.push.pubsub_messages().len(), 1);
+    assert_eq!(shared.push.pubsub_messages().len(), 2);
 
     let rejected = post(
         &graph,
@@ -237,7 +237,7 @@ async fn direct_graph_and_admin_writes_publish_in_commit_order() {
     .await;
     assert_eq!(moved.status(), StatusCode::CREATED);
     assert_eq!(shared.push.jmap_log().len(), 14);
-    assert_eq!(shared.push.pubsub_messages().len(), 2);
+    assert_eq!(shared.push.pubsub_messages().len(), 3);
     let notifications = shared.push.graph_log();
     assert_eq!(notifications.len(), 1);
     let change = &notifications[0]["body"]["value"][0];
@@ -272,19 +272,50 @@ async fn gmail_pubsub_publishes_on_step_after_watch() {
     assert_eq!(watch["historyId"], "1");
     assert!(watch.get("expiration").is_some());
 
+    let messages = get(&jmap, "/test/gmail/pubsub/messages").await;
+    let messages = messages.as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    let initial = &messages[0];
+    assert_eq!(initial["subscription"], "projects/p/subscriptions/mail");
+    let data = initial["message"]["data"].as_str().unwrap();
+    let decoded: Value = serde_json::from_slice(&base64_decode(data)).unwrap();
+    assert_eq!(decoded["emailAddress"], "test@example.com");
+    assert_eq!(decoded["historyId"].to_string(), watch["historyId"]);
+
     // A mutation advances account-1's state -> a Pub/Sub push is
     // published onto the mock source.
     step(&jmap, "new").await;
 
     let msgs = get(&jmap, "/test/gmail/pubsub/messages").await;
     let msgs = msgs.as_array().unwrap();
-    assert_eq!(msgs.len(), 1, "exactly one notification published");
-    let env = &msgs[0];
+    assert_eq!(
+        msgs.len(),
+        2,
+        "one notification each for registration and mutation"
+    );
+    let env = &msgs[1];
     assert_eq!(env["subscription"], "projects/p/subscriptions/mail");
     let data = env["message"]["data"].as_str().unwrap();
     let decoded: Value = serde_json::from_slice(&base64_decode(data)).unwrap();
     assert_eq!(decoded["emailAddress"], "test@example.com");
     // historyId advanced to 2 (counter 1 + 1) after the mutation.
+    assert_eq!(decoded["historyId"], 2);
+
+    let renewed = post(
+        &gmail_app,
+        "/gmail/v1/users/me/watch",
+        json!({ "topicName": "projects/p/topics/renewed" }),
+    )
+    .await;
+    assert_eq!(renewed.status(), StatusCode::OK);
+    assert_eq!(body_json(renewed).await["historyId"], "2");
+    let messages = get(&jmap, "/test/gmail/pubsub/messages").await;
+    let messages = messages.as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    let initial = &messages[2];
+    assert_eq!(initial["subscription"], "projects/p/subscriptions/renewed");
+    let data = initial["message"]["data"].as_str().unwrap();
+    let decoded: Value = serde_json::from_slice(&base64_decode(data)).unwrap();
     assert_eq!(decoded["historyId"], 2);
 }
 
@@ -308,10 +339,10 @@ async fn gmail_stop_cancels_watch() {
     .await;
     let resp = post(&gmail_app, "/gmail/v1/users/me/stop", json!({})).await;
     assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-    // After stop, a mutation publishes nothing.
+    // After stop, only the notification from registration remains.
     step(&jmap, "new").await;
     let msgs = get(&jmap, "/test/gmail/pubsub/messages").await;
-    assert!(msgs.as_array().unwrap().is_empty());
+    assert_eq!(msgs.as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -577,11 +608,11 @@ async fn personal_shared_and_public_push_per_account() {
     assert_eq!(frame["changed"]["account-personal"]["Email"], "push-0.1");
     expect_no_frame(&mut shared_ws).await;
 
-    // Gmail: exactly one Pub/Sub message, for the personal address.
+    // Gmail: registration and change notifications for the personal account.
     let msgs = get(&jmap, "/test/gmail/pubsub/messages").await;
-    assert_eq!(msgs.as_array().unwrap().len(), 1);
+    assert_eq!(msgs.as_array().unwrap().len(), 2);
     let decoded: Value =
-        serde_json::from_slice(&base64_decode(msgs[0]["message"]["data"].as_str().unwrap()))
+        serde_json::from_slice(&base64_decode(msgs[1]["message"]["data"].as_str().unwrap()))
             .unwrap();
     assert_eq!(decoded["emailAddress"], "user@example.com");
 
@@ -620,7 +651,7 @@ async fn personal_shared_and_public_push_per_account() {
 
     // No Gmail watch on the shared account: the sink is unchanged.
     let msgs = get(&jmap, "/test/gmail/pubsub/messages").await;
-    assert_eq!(msgs.as_array().unwrap().len(), 1);
+    assert_eq!(msgs.as_array().unwrap().len(), 2);
 
     // Graph: the shared subscription fired this time, the personal one
     // did not, and the public one stayed excluded exactly once (it is
