@@ -46,7 +46,13 @@ use crate::shared::SharedHandles;
 /// Fixture opt-ins under `[quirks.gcal]`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Quirks {}
+pub struct Quirks {
+    pub allow_reversed_spans: bool,
+    pub allow_zero_day_events: bool,
+    pub skip_invalid_attendees: bool,
+    pub ignore_non_array_attendees: bool,
+    pub drop_invalid_organizer: bool,
+}
 
 #[derive(Clone)]
 pub struct AppState {

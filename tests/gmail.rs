@@ -399,6 +399,42 @@ async fn list_label_ids_require_ids_and_compose_with_search() {
 }
 
 #[tokio::test]
+async fn label_search_and_list_quirks_are_independent() {
+    for by_id in [false, true] {
+        for ignore in [false, true] {
+            let shared = label_scenario_with(&format!(
+                "quirks({{gmail = {{ search_by_label_id = {by_id}, ignore_label_ids = {ignore} }} }})"
+            ));
+            let app = gmail::router(gmail::AppState::for_test(shared));
+            // The keyword on a has a name identical to the id on b and c.
+            let (status, _) = write_json(
+                app.clone(),
+                "PATCH",
+                "/gmail/v1/users/me/labels/Label_project",
+                serde_json::json!({"name": "Label_dup"}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            for (kind, a, b, c) in [("messages", "a", "b", "c"), ("threads", "ta", "tb", "tc")] {
+                let base = format!("/gmail/v1/users/me/{kind}");
+                let exact = format!("{base}?q=label%3A%22Label_dup%22");
+                let folded = format!("{base}?q=label%3Alabel_dup");
+                let filtered = format!("{base}?labelIds=Label_dup&labelIds=INBOX&q=subject%3AA");
+                assert_eq!(
+                    listed(app.clone(), &exact, kind).await,
+                    if by_id { vec![c, b] } else { vec![a] }
+                );
+                assert_eq!(listed(app.clone(), &folded, kind).await, [a]);
+                assert_eq!(
+                    listed(app.clone(), &filtered, kind).await,
+                    if ignore { vec![a] } else { vec![] }
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn search_evaluates_the_gmail_operator_grammar() {
     let cases: &[(&str, &[&str])] = &[
         // Address equality: the plus address is a different mailbox.
@@ -1251,6 +1287,46 @@ async fn invalid_label_color_rejects_the_whole_write() {
     assert!(cleared.get("color").is_none());
     let (_, list) = get_json_with(app, labels).await;
     assert!(label_by_name(&list, "New").unwrap().get("color").is_none());
+}
+
+#[tokio::test]
+async fn invalid_color_quirk_loses_only_a_supplied_color() {
+    use serde_json::json;
+
+    let shared = label_scenario_with("quirks({ gmail = { drop_invalid_colors = true } })");
+    let app = gmail::router(gmail::AppState::for_test(shared));
+    let labels = "/gmail/v1/users/me/labels";
+    let (status, created) = post_json(
+        app.clone(),
+        labels,
+        json!({"name": "New", "color": {"textColor": "#ffffff"}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    assert!(created.get("color").is_none());
+    let (_, list) = get_json_with(app.clone(), labels).await;
+    assert!(label_by_name(&list, "New").unwrap().get("color").is_none());
+
+    let path = format!("{labels}/{}", created["id"].as_str().unwrap());
+    let color = json!({"textColor": "#ffffff", "backgroundColor": "#fb4c2f"});
+    for patch in [json!({"color": color}), json!({"name": "Keep"})] {
+        let (status, reply) = write_json(app.clone(), "PATCH", &path, patch).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["color"], color);
+    }
+    let (status, changed) = write_json(
+        app.clone(),
+        "PATCH",
+        &path,
+        json!({"name": "Changed", "color": "red"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert!(changed.get("color").is_none());
+    let (_, list) = get_json_with(app, labels).await;
+    let stored = label_by_name(&list, "Changed").unwrap();
+    assert_eq!(stored["id"], created["id"]);
+    assert!(stored.get("color").is_none());
 }
 
 /// Gmail label CRUD over HTTP: a user
@@ -3279,6 +3355,10 @@ async fn include_spam_trash_off_takes_the_thread_summary_from_listed_messages_on
 }
 
 fn label_scenario() -> SharedHandles {
+    label_scenario_with("")
+}
+
+fn label_scenario_with(settings: &str) -> SharedHandles {
     let scenario = r#"
         fixture({ name = "labels", state = "l-0" })
         account({ id = "account-1", name = "test@example.com", primary = true })
@@ -3298,7 +3378,9 @@ fn label_scenario() -> SharedHandles {
             from = "c@example.com", to = { "test@example.com" },
             subject = "C", body_text = "C.", message_id = { "<c@example.com>" } })
     "#;
-    SharedHandles::for_test(lua::load_source(scenario, "@labels").unwrap())
+    SharedHandles::for_test(
+        lua::load_source(&format!("{scenario}\n{settings}"), "@labels").unwrap(),
+    )
 }
 
 async fn has_label(app: saehrimnir::web::Router, id: &str, label: &str) -> bool {

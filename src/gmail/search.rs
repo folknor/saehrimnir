@@ -43,7 +43,8 @@
 //!   `in:anywhere` also widens the base itself ([`Query::scope`]).
 //! - `label:` - a case-insensitive display name from `labels.list`.
 //!   Spaces and slashes can be written as hyphens. Quoting preserves
-//!   punctuation, operator text and non-ASCII characters.
+//!   punctuation, operator text and non-ASCII characters. With
+//!   `search_by_label_id`, an exact id takes precedence over names.
 //! - `after:` (inclusive) / `before:` (exclusive) - all digits is Unix
 //!   seconds; otherwise `YYYY/M/D` at UTC midnight (Gmail uses Pacific
 //!   midnight; UTC is the mock's fixed frame). Compared to `received_at`
@@ -151,7 +152,11 @@ impl Query {
         for l in fixture.gmail_user_labels(account_id) {
             labels.push((format!("Label_{}", l.suffix), l.name));
         }
-        resolve_labels(&mut self.root, &labels);
+        resolve_labels(
+            &mut self.root,
+            &labels,
+            fixture.quirks.gmail.search_by_label_id,
+        );
         self
     }
 
@@ -212,12 +217,20 @@ fn normalize_label(s: &str) -> String {
     s.to_lowercase().replace([' ', '/'], "-")
 }
 
-fn resolve_labels(n: &mut Node, labels: &[(String, String)]) {
+fn resolve_labels(n: &mut Node, labels: &[(String, String)], by_id: bool) {
     match n {
-        Node::And(v) | Node::Or(v) => v.iter_mut().for_each(|c| resolve_labels(c, labels)),
-        Node::Not(c) => resolve_labels(c, labels),
+        Node::And(v) | Node::Or(v) => {
+            for child in v {
+                resolve_labels(child, labels, by_id);
+            }
+        }
+        Node::Not(c) => resolve_labels(c, labels, by_id),
         Node::Leaf(leaf) => {
             if let Leaf::Label(value) = leaf {
+                if by_id && labels.iter().any(|(id, _)| id == value) {
+                    *leaf = Leaf::LabelIds(BTreeSet::from([value.clone()]));
+                    return;
+                }
                 let lower = value.to_lowercase();
                 let exact: BTreeSet<_> = labels
                     .iter()

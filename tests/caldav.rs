@@ -692,6 +692,122 @@ async fn put_keeps_unmodelled_properties_alongside_live_structured_fields() {
 }
 
 #[tokio::test]
+async fn lossy_put_quirks_apply_to_the_master_and_detached_events() {
+    let uri = "/calendars/account-1/cal-work/loss.ics";
+    let input = concat!(
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//saehrimnir//mock CalDAV//EN\r\n",
+        "X-CALENDAR:work\r\nBEGIN:VEVENT\r\nUID:loss\r\nSUMMARY:Series\r\n",
+        "DTSTART:20260601T120000Z\r\nDTEND:20260601T130000Z\r\n",
+        "RRULE:FREQ=DAILY;COUNT=3\r\nATTACH:https://example.test/doc\r\nEND:VEVENT\r\n",
+        "BEGIN:VEVENT\r\nUID:loss\r\nRECURRENCE-ID:20260602T120000Z\r\n",
+        "SUMMARY:Edit\r\nDTSTART:20260602T120000Z\r\nDTEND:20260602T130000Z\r\n",
+        "URL:https://example.test/edit\r\nX-NOTE;X-MARK=1:extra\r\nEND:VEVENT\r\n",
+        "BEGIN:VEVENT\r\nUID:loss\r\nRECURRENCE-ID:20260603T120000Z\r\n",
+        "SUMMARY:Series\r\nDTSTART:20260603T120000Z\r\nDTEND:20260603T130000Z\r\n",
+        "X-ONLY:third\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+    );
+    let report = format!(
+        r#"<C:calendar-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav">
+        <D:prop><D:getetag/><C:calendar-data/></D:prop><D:href>{uri}</D:href>
+        </C:calendar-multiget>"#
+    );
+    for drop_properties in [false, true] {
+        for drop_parameters in [false, true] {
+            let mut fix =
+                fixture::load(std::path::Path::new("fixtures/graph-calendar-small.toml")).unwrap();
+            fix.quirks.caldav = caldav::Quirks {
+                drop_unmodelled_properties: drop_properties,
+                drop_unsupported_parameters: drop_parameters,
+            };
+            let app = caldav::router(caldav::AppState::for_test(SharedHandles::for_test(fix)));
+            let tagged = input
+                .replace("DTSTART:", "DTSTART;X-EXTRA=yes:")
+                .replace("SUMMARY:", "SUMMARY;LANGUAGE=en:");
+            if !drop_parameters {
+                assert_eq!(
+                    call_with(&app, "PUT", uri, &[], &tagged).await,
+                    StatusCode::BAD_REQUEST
+                );
+            }
+            let body = if drop_parameters { &tagged } else { input };
+            let put = app
+                .clone()
+                .oneshot(Request::put(uri).body(Body::from(body.to_owned())).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(put.status(), StatusCode::CREATED);
+            // The plain input is already canonical. Only a lossy PUT
+            // should need a follow-up GET for its validator.
+            assert_eq!(
+                put.headers().contains_key(header::ETAG),
+                !drop_properties && !drop_parameters
+            );
+            let get = app
+                .clone()
+                .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let tag = get.headers()[header::ETAG].to_str().unwrap().to_owned();
+            let served =
+                String::from_utf8(get.into_body().bytes().await.unwrap().to_vec()).unwrap();
+            for line in [
+                "SUMMARY:Series",
+                "SUMMARY:Edit",
+                "RECURRENCE-ID:20260602T120000Z",
+            ] {
+                assert!(served.contains(line), "{served}");
+            }
+            assert!(!served.contains("X-EXTRA") && !served.contains("LANGUAGE"));
+            for line in [
+                "X-CALENDAR:work",
+                "ATTACH:",
+                "URL:",
+                "X-NOTE;X-MARK=1:extra",
+                "X-ONLY:third",
+                "RECURRENCE-ID:20260603T120000Z",
+            ] {
+                assert_eq!(served.contains(line), !drop_properties, "{served}");
+            }
+            let (status, result) = send_with(
+                app.clone(),
+                "REPORT",
+                "/calendars/account-1/cal-work/",
+                Some("1"),
+                &report,
+            )
+            .await;
+            assert_eq!(status, StatusCode::MULTI_STATUS);
+            assert!(result.contains(&tag.replace('"', "&quot;")), "{result}");
+            assert!(result.contains(&served), "{result}");
+
+            for bad in [
+                "SUMMARY;LANGUAGE:",
+                "BEGIN:VTODO\r\nEND:VTODO\r\nSUMMARY:",
+                "EXRULE:FREQ=DAILY\r\nSUMMARY:",
+            ] {
+                let malformed = input.replace("SUMMARY:", bad);
+                assert_eq!(
+                    call_with(&app, "PUT", uri, &[], &malformed).await,
+                    StatusCode::BAD_REQUEST
+                );
+            }
+            // Only the exact stored projection earns a strong PUT validator.
+            let echo = app
+                .oneshot(
+                    Request::put(uri)
+                        .header(header::IF_MATCH, &tag)
+                        .body(Body::from(served))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(echo.status(), StatusCode::NO_CONTENT);
+            assert!(echo.headers().contains_key(header::ETAG));
+        }
+    }
+}
+
+#[tokio::test]
 async fn detached_residue_alone_keeps_its_slot_and_retires_with_it() {
     let (app, handle) = shared_router();
     let uri = "/calendars/account-1/cal-work/ev-extra.ics";

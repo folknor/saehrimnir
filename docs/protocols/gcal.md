@@ -154,6 +154,20 @@ this to create a weekly meeting that stays at 09:00 across a DST change.
   attendee edit. Echoing visible fields preserves richer
   metadata for the same participants.
 
+To test partial writes, enable these independent
+[server quirks](../fixture-format.md#server-quirks) under `[quirks.gcal]`.
+
+- `skip_invalid_attendees = true` skips entries without a valid email.
+  Valid entries keep their order and responses. If every entry is
+  skipped, the supplied array clears the mailbox attendees.
+- `ignore_non_array_attendees = true` treats a non-array `attendees`
+  (including `null`) as omitted. A new event has no attendees. PATCH
+  keeps the current list and an instance still inherits later changes
+  to the series when it did so before the write.
+- `drop_invalid_organizer = true` treats an organizer without a valid
+  email like `null`. POST omits it and PATCH clears a mailbox organizer.
+  Instance PATCH still rejects any `organizer`.
+
 ### Dates and times
 
 Create requires both `start` and `end`. Use `{"date":"2026-06-01"}` on
@@ -179,6 +193,15 @@ be at or after the start for timed events and on a later date for
 all-day events. The mock compares timed values after resolving offsets
 and time zones. An invalid interval returns 400 `invalid` and leaves
 the calendar unchanged.
+
+Two switches under `[quirks.gcal]` relax these comparisons on POST and
+PATCH. Set `allow_reversed_spans = true` to accept an end before the
+start, timed or all-day. Set `allow_zero_day_events = true` to accept
+the same all-day date at both ends. GET returns the stored endpoints.
+The usual window tests still apply, so a reversed event can appear in
+a wide window and disappear when `timeMin` reaches its end. Endpoint
+parsing, matching value kinds and recurrence checks still apply. In
+particular, an edited occurrence cannot end before it starts.
 
 ### Move between calendars
 

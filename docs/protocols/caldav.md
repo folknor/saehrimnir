@@ -470,6 +470,23 @@ such as `LANGUAGE` on `SUMMARY` or an extension on `DTSTART`, causes
 PUT to return 400 before changing the stored event. This also applies
 to detached VEVENTs.
 
+To test readback after a successful but lossy PUT, enable either or
+both [server quirks](../fixture-format.md#server-quirks) under
+`[quirks.caldav]`.
+
+- `drop_unmodelled_properties = true` discards the extra VCALENDAR
+  and VEVENT lines described above. A detached VEVENT that differs
+  only in those lines disappears from the resource.
+- `drop_unsupported_parameters = true` accepts and drops unsupported
+  parameters on structured VEVENT properties. For example,
+  `SUMMARY;LANGUAGE=en:Planning` reads back as `SUMMARY:Planning`.
+  Parameters on retained extra lines survive.
+
+Both switches apply to masters and detached instances. Content line
+syntax, component nesting, alarms and recurrence checks still apply.
+A PUT that loses content returns no ETag. GET and REPORT supply the
+validator and calendar data for the retained content.
+
 PUT replaces any fixture `raw_ical` with the parsed event. Keep
 single-valued properties unique. For example, if you repeat SUMMARY,
 the last value wins.
@@ -675,7 +692,7 @@ component removes its edit.
 - `RDATE;VALUE=PERIOD`, and of the detached VEVENTs a PUT writes, the
   shapes "Edited instances" refuses (`RANGE`, a slot claimed twice, no
   master).
-- Structured VEVENT attachments (`ATTACH` survives as a content line).
+- Structured VEVENT attachments (`ATTACH` survives as a content line by default).
   A body's VTIMEZONE is accepted but
   never evaluated: its TZID is resolved from the bundled tzdb, and none
   is emitted.

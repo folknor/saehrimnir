@@ -184,6 +184,19 @@ A listed thread needs one eligible message matching the entire query
 and every `labelIds` value. Its snippet and sort time can come from
 a different eligible message in the thread.
 
+Two independent [server quirks](../fixture-format.md#server-quirks)
+under `[quirks.gmail]` affect both message and thread lists.
+
+- `search_by_label_id = true` makes `label:` try an exact, case-sensitive
+  id from the account's label list before matching display names.
+  If one label is named `Label_9` and another has id `Label_9`,
+  `label:Label_9` selects the latter. Quoting the operand has the same
+  effect. A different spelling falls back to display-name matching.
+- `ignore_label_ids = true` ignores all `labelIds` query parameters.
+  The account, Spam and Trash rules and `q` still apply. Check the labels
+  on fetched messages before assigning them to the selected folder.
+  Watch filters and label writes are unchanged.
+
 ### Message fetch
 
 ```
@@ -628,6 +641,12 @@ flag change.
   any rename.
 - `DELETE /labels/{id}` returns 204. PATCH and DELETE return 404 for
   unknown ids and system labels.
+
+With `drop_invalid_colors = true` under `[quirks.gmail]`, an incomplete
+or wrongly typed color acts like `null`. An otherwise valid POST creates
+an uncolored label and PATCH clears the old color while applying a valid
+rename. Omitting `color` on PATCH still preserves it. Check `labels.list`
+to see what was stored.
 
 The wire id `Label_<x>` is a function of the suffix `<x>`, backed by a
 roleless mailbox `<x>` of the account and/or the raw keyword `<x>` on its

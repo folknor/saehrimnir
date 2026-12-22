@@ -97,7 +97,10 @@ use etag::{IfMatchOutcome, if_match as if_match_matches};
 /// Fixture opt-ins under `[quirks.caldav]`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Quirks {}
+pub struct Quirks {
+    pub drop_unmodelled_properties: bool,
+    pub drop_unsupported_parameters: bool,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -949,7 +952,7 @@ fn handle_put(
                 )))
                 .expect("static PUT refusal builds");
         }
-        let resource = match ical::parse_resource(body_str) {
+        let resource = match ical::parse_resource(body_str, fixture.quirks.caldav) {
             Ok(p) => p,
             Err(msg) => return bad_request(&format!("PUT body: {msg}")),
         };

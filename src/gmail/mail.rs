@@ -361,7 +361,10 @@ fn label_value(
 }
 
 /// A supplied color is either an explicit clear or a complete pair.
-fn parse_label_color(color: &Value) -> Result<Option<GmailLabelColor>, &'static str> {
+fn parse_label_color(
+    color: &Value,
+    drop_invalid: bool,
+) -> Result<Option<GmailLabelColor>, &'static str> {
     if color.is_null() {
         return Ok(None);
     }
@@ -369,6 +372,9 @@ fn parse_label_color(color: &Value) -> Result<Option<GmailLabelColor>, &'static 
         color["textColor"].as_str(),
         color["backgroundColor"].as_str(),
     ) else {
+        if drop_invalid {
+            return Ok(None);
+        }
         return Err("label color requires textColor and backgroundColor strings");
     };
     Ok(Some(GmailLabelColor {
@@ -440,11 +446,11 @@ async fn create_label(
             );
         }
     };
-    let color = match parse_label_color(&body["color"]) {
+    let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
+    let color = match parse_label_color(&body["color"], fix.quirks.gmail.drop_invalid_colors) {
         Ok(color) => color,
         Err(reason) => return mailbox_label_error(reason),
     };
-    let mut fix = state.shared.fixture.write().expect("fixture lock poisoned");
     let (parent_id, leaf) = mailbox_label_location(&fix, &account_id, None, &name);
     let saved_seq = fix.synthetic_mailbox_seq;
     let mut new_id = fix.mint_mailbox_id();
@@ -536,7 +542,11 @@ async fn patch_label(
         return not_found();
     };
     // Validate before a rename can change the mailbox or keyword label.
-    let color_update = match body.get("color").map(parse_label_color).transpose() {
+    let color_update = match body
+        .get("color")
+        .map(|color| parse_label_color(color, fix.quirks.gmail.drop_invalid_colors))
+        .transpose()
+    {
         Ok(update) => update,
         Err(reason) => return mailbox_label_error(reason),
     };
@@ -892,7 +902,7 @@ fn matches_list_selection(
     search: Option<&super::search::Query>,
     email: &Email,
 ) -> bool {
-    let labels_match = q.label_ids.is_empty() || {
+    let labels_match = fixture.quirks.gmail.ignore_label_ids || q.label_ids.is_empty() || {
         let labels = fixture.gmail_label_ids(email);
         q.label_ids.iter().all(|id| labels.contains(id))
     };

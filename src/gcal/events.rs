@@ -979,7 +979,7 @@ fn patch_instance(
     let mut body = obj.clone();
     body.remove("recurrence");
     let mut eff = master.materialize(occ);
-    apply_event_patch(&mut eff, &Value::Object(body))?;
+    apply_event_patch(&mut eff, &Value::Object(body), fix.quirks.gcal)?;
     if eff.is_all_day != master.is_all_day {
         return Err(bad("an instance cannot switch between timed and all-day"));
     }
@@ -1015,7 +1015,7 @@ fn patch_instance(
     if obj.contains_key("location") {
         ov.location = Some(eff.location.clone());
     }
-    if obj.contains_key("attendees") {
+    if obj.get("attendees").is_some_and(Value::is_array) {
         // The replacement list carries each attendee's own status.
         ov.participants = Some(eff.participants.clone());
         ov.statuses.clear();
@@ -1207,7 +1207,7 @@ async fn patch_event(
         return error(StatusCode::BAD_REQUEST, &m, "invalid");
     }
     let mut clone = base.clone();
-    if let Err(resp) = apply_event_patch(&mut clone, &parsed) {
+    if let Err(resp) = apply_event_patch(&mut clone, &parsed, fix.quirks.gcal) {
         return *resp;
     }
     // A flip between timed and all-day that keeps the exclusions or
@@ -1472,15 +1472,12 @@ fn build_event_from_create(
             ))
         })?;
     let is_all_day = start_when.all_day;
-    check_interval(start_when.at, end_when.at, is_all_day)?;
+    let quirks = fix.quirks.gcal;
+    check_interval(start_when.at, end_when.at, is_all_day, quirks)?;
     let time_zone = start_when.zone.clone().filter(|_| !is_all_day);
 
-    let organizer = parse_organizer(&body["organizer"])?;
-    let attendees = obj
-        .get("attendees")
-        .map(parse_attendees)
-        .transpose()?
-        .unwrap_or_default();
+    let organizer = parse_organizer(&body["organizer"], quirks)?;
+    let attendees = parse_attendees(obj.get("attendees"), quirks)?.unwrap_or_default();
 
     let id = fix.mint_event_id();
     let account_id = fix
@@ -1614,7 +1611,11 @@ struct GcalRecurrence {
     rdates: Vec<jiff::Timestamp>,
 }
 
-fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response>> {
+fn apply_event_patch(
+    event: &mut Event,
+    body: &Value,
+    quirks: super::Quirks,
+) -> Result<(), Box<Response>> {
     let obj = body.as_object().ok_or_else(|| {
         Box::new(error(
             StatusCode::BAD_REQUEST,
@@ -1716,11 +1717,11 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
         if end.is_none() && event.recompute_end().is_none() {
             return Err(bad("start (duration out of range)"));
         }
-        check_interval(event.start, event.end, event.is_all_day)?;
+        check_interval(event.start, event.end, event.is_all_day, quirks)?;
     }
-    if let Some(value) = obj.get("attendees") {
+    if let Some(attendees) = parse_attendees(obj.get("attendees"), quirks)? {
         event.participants = crate::fixture::replace_mailbox_attendees(
-            parse_attendees(value)?,
+            attendees,
             &event.participants,
             |row, old| row.graph_type() == old.graph_type(),
             |new, old| new.as_google() == old.as_google(),
@@ -1729,7 +1730,7 @@ fn apply_event_patch(event: &mut Event, body: &Value) -> Result<(), Box<Response
     // The calendar PATCH accepts an organizer in the same address
     // shape as event creation.
     if let Some(value) = obj.get("organizer") {
-        if let Some(mut organizer) = parse_organizer(value)? {
+        if let Some(mut organizer) = parse_organizer(value, quirks)? {
             if let Some(prior) = event.organizer() {
                 organizer.carry_dav_spelling(&prior.address);
             }
@@ -1786,11 +1787,12 @@ fn check_interval(
     start: jiff::Timestamp,
     end: jiff::Timestamp,
     all_day: bool,
+    quirks: super::Quirks,
 ) -> Result<(), Box<Response>> {
-    if end < start {
+    if end < start && !quirks.allow_reversed_spans {
         return Err(invalid("the event ends before it starts"));
     }
-    if all_day && end == start {
+    if all_day && end == start && !quirks.allow_zero_day_events {
         return Err(invalid("an all-day event must span at least one day"));
     }
     Ok(())
@@ -1892,26 +1894,43 @@ fn parse_address(v: &Value) -> Option<CalendarAddress> {
     CalendarAddress::from_mailbox(email, name)
 }
 
-fn parse_organizer(value: &Value) -> Result<Option<CalendarAddress>, Box<Response>> {
-    if value.is_null() {
-        return Ok(None);
+fn parse_organizer(
+    value: &Value,
+    quirks: super::Quirks,
+) -> Result<Option<CalendarAddress>, Box<Response>> {
+    let address = parse_address(value);
+    if address.is_none() && !value.is_null() && !quirks.drop_invalid_organizer {
+        return Err(invalid("organizer requires a valid email address"));
     }
-    parse_address(value)
-        .map(Some)
-        .ok_or_else(|| invalid("organizer requires a valid email address"))
+    Ok(address)
 }
 
-fn parse_attendees(value: &Value) -> Result<Vec<EventParticipant>, Box<Response>> {
-    value
-        .as_array()
-        .ok_or_else(|| invalid("attendees must be an array"))?
-        .iter()
-        .enumerate()
-        .map(|(i, entry)| {
-            parse_attendee(entry)
-                .ok_or_else(|| invalid(&format!("attendees[{i}] requires a valid email address")))
-        })
-        .collect()
+/// None leaves a PATCH roster inherited or unchanged. Even an array
+/// whose entries are all skipped is a replacement.
+fn parse_attendees(
+    value: Option<&Value>,
+    quirks: super::Quirks,
+) -> Result<Option<Vec<EventParticipant>>, Box<Response>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let Some(entries) = value.as_array() else {
+        if quirks.ignore_non_array_attendees {
+            return Ok(None);
+        }
+        return Err(invalid("attendees must be an array"));
+    };
+    let mut attendees = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        if let Some(row) = parse_attendee(entry) {
+            attendees.push(row);
+        } else if !quirks.skip_invalid_attendees {
+            return Err(invalid(&format!(
+                "attendees[{i}] requires a valid email address"
+            )));
+        }
+    }
+    Ok(Some(attendees))
 }
 
 /// Parse a Google Calendar attendee: the `{email, displayName}`

@@ -22,7 +22,12 @@ use saehrimnir::shared::SharedHandles;
 use saehrimnir::{fixture, gcal, graph, smtp};
 
 fn router() -> saehrimnir::web::Router {
-    let fix = fixture::load(Path::new("fixtures/graph-calendar-small.toml")).unwrap();
+    router_with_quirks(gcal::Quirks::default())
+}
+
+fn router_with_quirks(quirks: gcal::Quirks) -> saehrimnir::web::Router {
+    let mut fix = fixture::load(Path::new("fixtures/graph-calendar-small.toml")).unwrap();
+    fix.quirks.gcal = quirks;
     gcal::router(gcal::AppState::for_test(SharedHandles::for_test(fix)))
 }
 
@@ -365,6 +370,72 @@ async fn event_writes_check_the_resulting_interval() {
 }
 
 #[tokio::test]
+async fn span_quirks_store_the_endpoints_and_keep_the_window_tests() {
+    let events = "/calendar/v3/calendars/cal-personal/events";
+    for (start, end, lower, zero_day) in [
+        (
+            json!({"dateTime": "2026-06-01T09:00:00Z"}),
+            json!({"dateTime": "2026-06-01T08:00:00Z"}),
+            "08:00:00",
+            false,
+        ),
+        (
+            json!({"date": "2026-06-02"}),
+            json!({"date": "2026-06-01"}),
+            "00:00:00",
+            false,
+        ),
+        (
+            json!({"date": "2026-06-01"}),
+            json!({"date": "2026-06-01"}),
+            "00:00:00",
+            true,
+        ),
+    ] {
+        let body = json!({"start": start, "end": end});
+        for allow_zero_day_events in [false, true] {
+            let r = router_with_quirks(gcal::Quirks {
+                allow_reversed_spans: !allow_zero_day_events,
+                allow_zero_day_events,
+                ..Default::default()
+            });
+            let (status, created) = http(&r, "POST", events, Some(body.clone())).await;
+            if zero_day != allow_zero_day_events {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{created}");
+                continue;
+            }
+            assert_eq!(status, StatusCode::OK, "{created}");
+            let path = format!("{events}/{}", created["id"].as_str().unwrap());
+            let (_, received) = http(&r, "GET", &path, None).await;
+            assert_eq!(received, created);
+            for key in ["date", "dateTime"] {
+                assert_eq!(received["start"][key], start[key]);
+                assert_eq!(received["end"][key], end[key]);
+            }
+            let list = format!("{events}?timeMax=2026-06-03T00:00:00Z&timeMin=");
+            let (_, wide) = http(&r, "GET", &format!("{list}2026-05-31T00:00:00Z"), None).await;
+            assert_eq!(wide["items"], json!([created]));
+            let (_, narrow) = http(&r, "GET", &format!("{list}2026-06-01T{lower}Z"), None).await;
+            assert_eq!(narrow["items"], json!([]));
+
+            // Restore a positive span, then change only its end.
+            let valid = if start.get("date").is_some() {
+                json!({"end": {"date": "2026-06-03"}})
+            } else {
+                json!({"end": {"dateTime": "2026-06-01T10:00:00Z"}})
+            };
+            assert_eq!(
+                http(&r, "PATCH", &path, Some(valid)).await.0,
+                StatusCode::OK
+            );
+            let (_, changed) = http(&r, "PATCH", &path, Some(json!({"end": end}))).await;
+            assert_eq!(changed["end"], created["end"]);
+            assert_eq!(http(&r, "GET", &path, None).await.1, changed);
+        }
+    }
+}
+
+#[tokio::test]
 async fn start_patch_carries_a_stored_duration_but_keeps_an_instances_end() {
     let fix = fixture::load(Path::new("fixtures/calendar-frames.toml")).unwrap();
     let r = gcal::router(gcal::AppState::for_test(SharedHandles::for_test(fix)));
@@ -418,6 +489,118 @@ async fn invalid_participants_reject_the_whole_event_write() {
     assert_eq!(status, StatusCode::OK, "{cleared}");
     assert!(cleared.get("attendees").is_none());
     assert!(cleared.get("organizer").is_none());
+}
+
+#[tokio::test]
+async fn participant_quirks_preserve_valid_siblings_and_distinguish_omission_from_clear() {
+    let events = "/calendar/v3/calendars/cal-personal/events";
+    let valid = json!({"email": "valid@example.com", "responseStatus": "accepted"});
+    for skip in [false, true] {
+        let r = router_with_quirks(gcal::Quirks {
+            skip_invalid_attendees: skip,
+            drop_invalid_organizer: !skip,
+            ..Default::default()
+        });
+        let mut body = json!({
+            "start": {"date": "2026-06-01"}, "end": {"date": "2026-06-02"},
+            "recurrence": ["RRULE:FREQ=DAILY;COUNT=2"],
+            "attendees": [valid, null, {"email": "bad"}],
+            "organizer": {"email": "bad"}
+        });
+        assert_eq!(
+            http(&r, "POST", events, Some(body.clone())).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        if skip {
+            body["organizer"] = json!({"email": "host@example.com"});
+        } else {
+            body["attendees"] = json!([valid]);
+        }
+        let (status, created) = http(&r, "POST", events, Some(body)).await;
+        assert_eq!(status, StatusCode::OK, "{created}");
+        assert_eq!(created["organizer"].is_object(), skip);
+        assert_eq!(created["attendees"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            gcal_attendee_status(&created, "valid@example.com").as_deref(),
+            Some("accepted")
+        );
+        let path = format!("{events}/{}", created["id"].as_str().unwrap());
+        assert_eq!(http(&r, "GET", &path, None).await.1, created);
+        let instance = format!("{path}_20260602");
+        let bad_org = json!({"organizer": {"email": "bad"}, "summary": "Changed"});
+        assert_eq!(
+            http(&r, "PATCH", &instance, Some(bad_org.clone())).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        if skip {
+            let edit = json!({"attendees": [null, {"email": "other@example.com"}]});
+            let (status, changed) = http(&r, "PATCH", &instance, Some(edit)).await;
+            assert_eq!(status, StatusCode::OK, "{changed}");
+            assert_eq!(changed["attendees"][0]["email"], "other@example.com");
+            assert_eq!(http(&r, "GET", &instance, None).await.1, changed);
+            let (_, master) = http(&r, "PATCH", &path, Some(json!({"attendees": [null]}))).await;
+            assert!(master.get("attendees").is_none());
+            assert_eq!(master["organizer"]["email"], "host@example.com");
+        } else {
+            let host = json!({"organizer": {"email": "host@example.com"}});
+            let (_, master) = http(&r, "PATCH", &path, Some(host)).await;
+            assert_eq!(master["organizer"]["email"], "host@example.com");
+            let (_, changed) = http(&r, "PATCH", &path, Some(bad_org)).await;
+            assert_eq!(changed["summary"], "Changed");
+            assert!(changed.get("organizer").is_none());
+            assert_eq!(changed["attendees"], created["attendees"]);
+            assert_eq!(http(&r, "GET", &path, None).await.1, changed);
+        }
+    }
+}
+
+#[tokio::test]
+async fn ignored_attendee_container_leaves_instance_responses_inherited() {
+    let events = "/calendar/v3/calendars/cal-personal/events";
+    for ignore in [false, true] {
+        let r = router_with_quirks(gcal::Quirks {
+            ignore_non_array_attendees: ignore,
+            ..Default::default()
+        });
+        let body = json!({
+            "start": {"date": "2026-06-01"}, "end": {"date": "2026-06-02"},
+            "recurrence": ["RRULE:FREQ=DAILY;COUNT=2"], "attendees": {}
+        });
+        let (status, created) = http(&r, "POST", events, Some(body)).await;
+        if !ignore {
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            continue;
+        }
+        assert_eq!(status, StatusCode::OK, "{created}");
+        assert!(created.get("attendees").is_none());
+        let path = format!("{events}/{}", created["id"].as_str().unwrap());
+        let instance = format!("{path}_20260602");
+        let email = "guest@example.com";
+        let roster =
+            |status: &str| json!({"attendees": [{"email": email, "responseStatus": status}]});
+        assert_eq!(
+            http(&r, "PATCH", &path, Some(roster("accepted"))).await.0,
+            StatusCode::OK
+        );
+        for target in [&path, &instance] {
+            let patch = json!({"attendees": null, "summary": "Kept"});
+            let (_, changed) = http(&r, "PATCH", target, Some(patch)).await;
+            assert_eq!(changed["summary"], "Kept");
+            assert_eq!(
+                gcal_attendee_status(&changed, email).as_deref(),
+                Some("accepted")
+            );
+        }
+        assert_eq!(
+            http(&r, "PATCH", &path, Some(roster("declined"))).await.0,
+            StatusCode::OK
+        );
+        let (_, updated) = http(&r, "GET", &instance, None).await;
+        assert_eq!(
+            gcal_attendee_status(&updated, email).as_deref(),
+            Some("declined")
+        );
+    }
 }
 
 /// A supplied `timeMin` / `timeMax` must be RFC 3339 with an offset;

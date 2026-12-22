@@ -1060,7 +1060,7 @@ fn is_ical_token(s: &str) -> bool {
 fn parse_vevent(body: &str) -> Result<ParsedEvent, String> {
     let ParsedResource {
         master, detached, ..
-    } = parse_resource(body)?;
+    } = parse_resource(body, super::Quirks::default())?;
     if !detached.is_empty() {
         return Err("expected a single master VEVENT".into());
     }
@@ -1074,7 +1074,7 @@ pub(super) struct ParsedResource {
 }
 
 /// Read one master and its detached VEVENTs from a calendar resource.
-pub(super) fn parse_resource(body: &str) -> Result<ParsedResource, String> {
+pub(super) fn parse_resource(body: &str, quirks: super::Quirks) -> Result<ParsedResource, String> {
     let mut calendar = String::new();
     let lines = checked_lines(body)?;
     let mut master = None;
@@ -1129,7 +1129,7 @@ pub(super) fn parse_resource(body: &str) -> Result<ParsedResource, String> {
                 {
                     reminders.push(parse_valarm(&a)?);
                 } else if component == "VEVENT" {
-                    let event = parse_component(&props, std::mem::take(&mut reminders))?;
+                    let event = parse_component(&props, std::mem::take(&mut reminders), quirks)?;
                     props.clear();
                     if event.recurrence_id.is_some() {
                         detached.push(event);
@@ -1154,7 +1154,9 @@ pub(super) fn parse_resource(body: &str) -> Result<ParsedResource, String> {
                     .push((entry, line.clone()));
             }
             _ if inside(&stack, "VCALENDAR") => {
-                if !matches!(cl.name.as_str(), "VERSION" | "PRODID") {
+                if !quirks.drop_unmodelled_properties
+                    && !matches!(cl.name.as_str(), "VERSION" | "PRODID")
+                {
                     calendar.push_str(line);
                     calendar.push_str("\r\n");
                 }
@@ -1201,6 +1203,7 @@ fn check_event_params(cl: &ContentLine<'_>) -> Result<(), String> {
 fn parse_component(
     props: &[(ContentLine<'_>, &str)],
     reminders: Vec<crate::fixture::Reminder>,
+    quirks: super::Quirks,
 ) -> Result<ParsedEvent, String> {
     let mut recurrence_id = None;
     let mut status = None;
@@ -1221,7 +1224,11 @@ fn parse_component(
     let mut rdates = Vec::new();
     let mut residue = String::new();
     for (cl, line) in props {
-        check_event_params(cl)?;
+        // checked_lines has already validated the syntax. Structured
+        // parsers only consume parameters they understand.
+        if !quirks.drop_unsupported_parameters {
+            check_event_params(cl)?;
+        }
         let value = cl.value;
         match cl.name.as_str() {
             "UID" => uid = Some(unescape_text(value)),
@@ -1283,6 +1290,7 @@ fn parse_component(
                     return Err("VEVENT has more than one RECURRENCE-ID".into());
                 }
             }
+            _ if quirks.drop_unmodelled_properties => {}
             _ => {
                 residue.push_str(line);
                 residue.push_str("\r\n");

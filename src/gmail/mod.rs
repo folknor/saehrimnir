@@ -27,6 +27,9 @@ use crate::shared::SharedHandles;
 pub struct Quirks {
     pub silent_watch: bool,
     pub unfiltered_watch: bool,
+    pub search_by_label_id: bool,
+    pub ignore_label_ids: bool,
+    pub drop_invalid_colors: bool,
 }
 
 #[derive(Clone)]
