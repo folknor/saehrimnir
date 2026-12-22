@@ -506,8 +506,8 @@ pub struct UserInfoState {
 /// - a Bearer header that is malformed (empty token, embedded
 ///   whitespace, a repeated `Authorization` field, non-ASCII bytes):
 ///   400 with `Bearer error="invalid_request"`;
-/// - a well-formed token that is not an active ACCESS token (unknown,
-///   invalidated, or a refresh token): 401 with
+/// - a well-formed token that does not resolve to an active ACCESS token
+///   for a declared account: 401 with
 ///   `Bearer error="invalid_token"`.
 pub async fn userinfo_endpoint(State(state): State<UserInfoState>, headers: HeaderMap) -> Response {
     let token = match classify_authorization(&headers) {
@@ -527,21 +527,14 @@ pub async fn userinfo_endpoint(State(state): State<UserInfoState>, headers: Head
         }
         Authorization::Bearer(token) => token,
     };
-    let Some(account_id) = state.store.account_for_access_token(&token) else {
+    let fixture = state.fixture.read().expect("fixture lock poisoned");
+    let Some(acct) = account_for_token(&fixture, &state.store, &token) else {
         return bearer_error(
             StatusCode::UNAUTHORIZED,
             "invalid_token",
-            "token is unknown, invalidated, or not an access token",
+            BearerFailure::Invalid.message(),
         );
     };
-
-    // Serve the token's account claims, not the primary's.
-    // `email` and `name` source from `account.name` (loader
-    // rejects non-email-shaped names so the claim is safe).
-    let fixture = state.fixture.read().expect("fixture lock poisoned");
-    let acct = fixture
-        .account(&account_id)
-        .unwrap_or_else(|| fixture.primary_account());
     Json(json!({
         "sub": acct.id,
         "email": acct.name,
@@ -652,7 +645,7 @@ pub fn bearer_token(headers: &HeaderMap) -> Option<String> {
 /// Decision for a request hitting one of the bearer-enforced
 /// listeners (JMAP, Graph, Gmail, gcal, People, CalDAV, CardDAV, EWS).
 pub enum BearerDecision {
-    /// Enforcement is off, or the token is active. Proceed.
+    /// Enforcement is off, or the token authorizes a declared account.
     Allow,
     /// Enforcement is on and the request lacks a valid token. The
     /// caller keeps its own body envelope and takes the HTTP status and
@@ -671,7 +664,7 @@ pub enum BearerFailure {
     /// Bearer scheme, but not one usable token (empty, embedded
     /// whitespace, repeated header, non-ASCII bytes).
     Malformed,
-    /// A well-formed token that is not an active ACCESS token.
+    /// A well-formed token without an active access binding to a declared account.
     Invalid,
 }
 
@@ -701,7 +694,7 @@ impl BearerFailure {
         match self {
             Self::Absent => "missing Authorization: Bearer header",
             Self::Malformed => "malformed Authorization: Bearer header",
-            Self::Invalid => "token is unknown, invalidated, or not an access token",
+            Self::Invalid => "token is not an active access token for a declared account",
         }
     }
 
@@ -764,9 +757,15 @@ pub fn declared_account_for_token(
     store: &TokenStore,
     token: &str,
 ) -> Option<String> {
-    store
-        .account_for_access_token(token)
-        .filter(|id| fixture.account(id).is_some())
+    account_for_token(fixture, store, token).map(|account| account.id.clone())
+}
+
+fn account_for_token<'a>(
+    fixture: &'a Fixture,
+    store: &TokenStore,
+    token: &str,
+) -> Option<&'a crate::fixture::Account> {
+    fixture.account(&store.account_for_access_token(token)?)
 }
 
 pub fn check_bearer(fixture: &Fixture, store: &TokenStore, headers: &HeaderMap) -> BearerDecision {
@@ -776,7 +775,7 @@ pub fn check_bearer(fixture: &Fixture, store: &TokenStore, headers: &HeaderMap) 
     match classify_authorization(headers) {
         Authorization::Absent => BearerDecision::Deny(BearerFailure::Absent),
         Authorization::Malformed => BearerDecision::Deny(BearerFailure::Malformed),
-        Authorization::Bearer(t) if store.account_for_access_token(&t).is_none() => {
+        Authorization::Bearer(t) if account_for_token(fixture, store, &t).is_none() => {
             BearerDecision::Deny(BearerFailure::Invalid)
         }
         Authorization::Bearer(_) => BearerDecision::Allow,
@@ -825,6 +824,46 @@ mod tests {
         store
             .issue("authorization_code", None, |_| "acct".to_string())
             .expect("no refresh presented")
+    }
+
+    #[tokio::test]
+    async fn undeclared_access_binding_is_rejected() {
+        let path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/jmap-oauth.toml");
+        let mut fixture = crate::fixture::load(&path).expect("load OAuth fixture");
+        fixture.oauth.enforce = true;
+        let store = TokenStore::new();
+        let token = store.mint("authorization_code", "undeclared");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {token}").parse().unwrap(),
+        );
+        assert!(matches!(
+            check_bearer(&fixture, &store, &headers),
+            BearerDecision::Deny(BearerFailure::Invalid)
+        ));
+
+        fixture.oauth.enforce = false;
+        assert!(matches!(
+            check_bearer(&fixture, &store, &headers),
+            BearerDecision::Allow
+        ));
+        assert_eq!(
+            account_from_bearer(&fixture, &store, &headers),
+            fixture.primary_account().id
+        );
+
+        let state = UserInfoState {
+            fixture: crate::shared::handle(fixture),
+            store,
+        };
+        let response = userinfo_endpoint(State(state), headers).await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response.headers()[header::WWW_AUTHENTICATE],
+            "Bearer error=\"invalid_token\""
+        );
     }
 
     #[test]

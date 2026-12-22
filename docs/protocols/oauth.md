@@ -95,8 +95,8 @@ Denials follow RFC 6750 section 3:
   non-ASCII field value: 400,
   `WWW-Authenticate: Bearer error="invalid_request"`, JSON
   `{ error, error_description }`;
-- a token that is not an active access token (unknown,
-  invalidated, or a refresh token): 401,
+- a token without an active access binding to a declared account
+  (unknown, invalidated, a refresh token, or bound to an undeclared account): 401,
   `WWW-Authenticate: Bearer error="invalid_token"`, JSON
   `{ error, error_description }`.
 
@@ -150,7 +150,7 @@ classifies it (`oauth::BearerFailure`, one rule for every listener):
 |---|---|---|
 | no `Authorization`, or a non-Bearer scheme | 401 | `Bearer` |
 | a malformed Bearer header, a repeated field, or a non-ASCII field value | 400 | `Bearer error="invalid_request"` |
-| a token that is not an active ACCESS token (unknown, invalidated, a refresh token) | 401 | `Bearer error="invalid_token"` |
+| a token without an active access binding to a declared account | 401 | `Bearer error="invalid_token"` |
 
 Each listener keeps its own body envelope, with the class status in
 it where the envelope carries one:
@@ -175,7 +175,8 @@ it where the envelope carries one:
   "detail": "..."}`, with `status` and the challenge set by the class.
 - IMAP and SMTP are unaffected; they have their own auth surfaces.
 
-The bearer must be an active access token minted by `/oauth/token`. A refused
+The bearer must be an active access token bound to an account the fixture
+declares. This also applies to tokens minted directly in the store. A refused
 request never reaches a listener's request tap, so it records no row
 in `GET /test/requests` and fires no announce trigger (the response
 file sink still sees it). `POST /test/fixture/reset` clears the
