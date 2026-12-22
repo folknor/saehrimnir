@@ -1,262 +1,527 @@
-# IMAP mock protocol contract
+# IMAP
+
+Use `fixtures/imap-small.toml` for a first sync. Connect to the `IMAP`
+port in the [readiness file](../orchestration.md#readiness-sentinel-contract)
+on `127.0.0.1`. Send each command with a tag and a CRLF line ending.
+These commands leave the fixture unchanged.
+
+```text
+a LOGIN test@example.com test
+b LIST "" "*"
+c EXAMINE INBOX
+d UID SEARCH UNSEEN
+e UID FETCH 1:* (UID FLAGS)
+f LOGOUT
+```
+
+Expect `INBOX` and `Archive`, two messages in INBOX and one unread
+message. With the default settings, commands `d` and `e` return
+
+```text
+* SEARCH 2
+d OK UID SEARCH completed
+* 1 FETCH (UID 1 FLAGS (\Seen))
+* 2 FETCH (UID 2 FLAGS (\Flagged))
+e OK UID FETCH completed
+```
+
+| To test | Start with |
+|---|---|
+| Login errors, TLS or capability negotiation | [Connection lifecycle](#connection-lifecycle) and [fixture controls](#fixture-controls) |
+| Folder discovery and counts | [Folder listing](#folder-listing) and [opening a mailbox](#opening-a-mailbox) |
+| Message filters and attachment downloads | [UID SEARCH](#uid-search) and [UID FETCH](#uid-fetch) |
+| Writeback and removal | [Changing messages](#changing-messages) and [CLOSE](#close-and-uid-expunge) |
+| Shared access and revocation | [Shared folders](#shared-folders) |
+| Polling, push and reconnects | [Selected mailbox updates](#selected-mailbox-updates), [resync](#condstore-and-qresync) and [UID resets](#uid-space-reset) |
 
 ## Connection lifecycle
 
-The server greets with `* OK saehrimnir IMAP4rev1 ready`.
+The greeting is `* OK saehrimnir IMAP4rev1 ready`. Choose the port
+according to how your client starts TLS.
 
-- The mock serves all three modes:
-  - `"none"` and `"starttls"`: the plain IMAP listener (sentinel
-    `IMAP`). Its pre-auth `CAPABILITY` reply appends `STARTTLS` to the
-    advertised set. After the handshake, CAPABILITY omits STARTTLS. `STARTTLS` replies `OK Begin TLS negotiation now` and the next
-    byte is the TLS handshake; the connection stays Not Authenticated.
-    It is `BAD` once encrypted or after authentication. Bytes the
-    client pipelined after the `STARTTLS` line (already in the
-    server's read buffer, so they would be read as if sent over TLS)
-    get `* BYE` and a close instead of an upgrade. The post-auth `[CAPABILITY ...]` response text
-    on LOGIN / AUTHENTICATE omits `STARTTLS`.
-  - `"tls"`: the implicit-TLS listener, bound only under
-    `--imaps-port` (sentinel `IMAPS`): handshake first, then the same
-    greeting over TLS, never offering `STARTTLS`.
-  - Both serve the one per-process self-signed certificate whose PEM
-    the mock writes beside the readiness file; trusting it is the
-    client's side. See `docs/orchestration.md`.
-  - A handshake that has not completed within 10 seconds, or is
-    interrupted by shutdown, drops the connection.
-- Compression is unsupported. QRESYNC negotiation requires `ENABLE`.
+- **Plain or STARTTLS** uses `IMAP`. To upgrade, issue `STARTTLS` before
+  authenticating, wait for the tagged `OK Begin TLS negotiation now`,
+  then start TLS and issue `CAPABILITY` again. You still need to log in.
+  Already encrypted or authenticated connections get `BAD` on STARTTLS.
+  Bytes buffered after the STARTTLS command cause `* BYE` and disconnect.
+- **Implicit TLS** uses `IMAPS`. Pass `--imaps-port 0` for an assigned
+  port or give a fixed port. The TLS handshake precedes the greeting.
 
-## Authentication
+Both use the same self-signed certificate. Trust this run's
+`tls-cert.pem` in the client. Use `--tls-san NAME` for additional
+hostnames. A handshake interrupted by shutdown or exceeding ten seconds
+ends the connection. See [Transport](../orchestration.md#transport).
 
-- The server accepts LOGIN (password), XOAUTH2 and OAUTHBEARER.
-- Every credential and method succeeds (no validation), but the
-  credential's identity is parsed and matched against the fixture's
-  declared `[[account]]`s. A match rebinds the connection's
-  `account_id`; subsequent LIST /
-  STATUS / SELECT / FETCH return only that account's mailboxes
-  and messages, plus whatever other accounts share with it through
-  the `#user/` namespace (see "Shared folders"). An unrecognised user (or no AUTH at all) keeps
-  the connection on the fixture's primary account.
-  - **LOGIN**: the (quoted) username arg is matched
-    case-insensitively against `account.name` (unique
-    case-insensitively, loader-enforced).
-  - **AUTHENTICATE PLAIN**: base64 of `\0user\0pass`. `user` is
-    matched as above.
-  - **AUTHENTICATE LOGIN**: two prompts, `+ VXNlcm5hbWU6`
-    (`Username:`) then `+ UGFzc3dvcmQ6` (`Password:`), each answered
-    with one base64 line; under SASL-IR the username rides the
-    command line and only the password is prompted for. The
-    username is matched as above; the password fails only on the
-    rejection sentinel, as for PLAIN. A `*` answer to either prompt
-    cancels with a tagged `BAD`.
-  - **AUTHENTICATE XOAUTH2 / OAUTHBEARER**: the `\x01`-separated
-    SASL blob is scanned for `auth=Bearer <token>` (looked up in
-    the OAuth `TokenStore`, same store the Google-family
-    listeners use); if no bearer match, the `user=` field is
-    tried instead. A token only matches when the fixture declares
-    the account it was minted for (the same rule every HTTP
-    listener applies, `oauth::declared_account_for_token`); a
-    token bound to an undeclared id is treated like an unknown one.
-- On a plaintext path the client's decision to send credentials is
-  its own auth policy (an explicit allow-cleartext setting), not a
-  capability probe; the mock never advertises `LOGINDISABLED`, so it
-  accepts credentials over either transport.
-- Advertised mechanisms: `CAPABILITY` (pre- and post-STARTTLS alike)
-  lists `AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR`,
-  every mechanism `AUTHENTICATE` completes, so a client that picks a
-  SASL mechanism from the capability list does not have to fall back
-  to the `LOGIN` command.
+### Capabilities and command support
 
-## Capabilities
+The default capability list, in order, is
 
-The default advertised list, post-authentication and pre-STARTTLS alike
-(`STARTTLS` is added only pre-auth on an unencrypted connection):
-`IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR
-IDLE ENABLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL
-APPENDLIMIT=26214400`.
+```text
+IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUTH=OAUTHBEARER SASL-IR IDLE ENABLE CONDSTORE QRESYNC MOVE UIDPLUS NAMESPACE ACL APPENDLIMIT=26214400
+```
 
-- `IMAP4REV1` - baseline.
-- `CONDSTORE` (RFC 4551) - enables HIGHESTMODSEQ in SELECT and the
-  `CHANGEDSINCE` modifier in FETCH. Probed by the
-  client's delta path.
-- `QRESYNC` (RFC 7162) - efficient resync. The mock advertises
-  `ENABLE` and `QRESYNC` in CAPABILITY and post-authentication
-  capability responses. It answers `ENABLE QRESYNC` with
-  `* ENABLED QRESYNC`.
-- `NAMESPACE` (RFC 2342) - advertised and implemented. Returns the
-  personal namespace (`("" "/")`), the other-users namespace
-  (`("#user/" "/")`) that surfaces shared folders, and a NIL shared
-  namespace. The
-  other-users namespace is advertised only when the fixture can ever
-  share a mailbox (`Fixture::imap_advertises_other_namespace`: any
-  static `[[acl]]`, any change-script `acl_grant`, or a non-personal
-  account); a personal-only fixture answers
-  `* NAMESPACE (("" "/")) NIL NIL`, modelling the common
-  personal-server shape where no `#user/` root exists.
-- `ACL` (RFC 4314) - advertised; `MYRIGHTS` and `GETACL` implemented
-  (read-only ACL surface, no SETACL/DELETEACL in v0).
-- `MOVE` (RFC 6851) and `UIDPLUS` (RFC 4315) - `UID MOVE`, `COPYUID`,
-  `APPENDUID` and `UID EXPUNGE`.
+Before authentication on a plain connection, `CAPABILITY` appends
+`STARTTLS`. Successful login includes the authenticated list in the
+tagged `OK [CAPABILITY ...]`. [Fixture overrides](#fixture-controls)
+can change both lists.
 
-Also advertised:
+The mock implements a subset of IMAP4rev1. Use the UID forms of
+`SEARCH`, `FETCH`, `STORE`, `COPY`, `MOVE` and `EXPUNGE`. The plain
+verbs get tagged `BAD`. Other unsupported commands include `UNSELECT`,
+`CHECK`, `SUBSCRIBE`, `UNSUBSCRIBE`, `LSUB`, `XLIST`, `ID`, `NOTIFY`,
+`COMPRESS`, `SORT` and `THREAD`. Advertising a command in a fixture
+does not implement it. MULTIAPPEND and BINARY are unsupported too.
 
-- `STARTTLS` (RFC 3501 6.2.1) - only in the pre-auth `CAPABILITY`
-  reply of an unencrypted connection. See "Connection lifecycle".
+### Authentication
 
-- `IDLE` (RFC 2177) - advertised in CAPABILITY and implemented. A
-  transition on the selected mailbox owner's account wakes an idling
-  connection. See [Selected mailbox updates](#selected-mailbox-updates).
+Use `LOGIN` or `AUTHENTICATE` before listing or opening folders.
+Credentials work over either transport. The mock accepts arbitrary
+passwords and bearer tokens even with HTTP OAuth enforcement enabled.
+To test a rejected password, send exactly `saehrimnir-reject-auth`
+with `LOGIN`, `AUTHENTICATE PLAIN` or `AUTHENTICATE LOGIN`. The result
+is `NO [AUTHENTICATIONFAILED]` and you can retry on the same connection.
 
-The default list omits these extensions (see [Fixture controls](#fixture-controls)).
+The username matches the `name` of a fixture `[[account]]`,
+ignoring surrounding whitespace and ASCII case. An unknown identity
+succeeds on the primary account. Check the listing if a login succeeds
+but shows unexpected mail.
 
-- `NOTIFY`, `COMPRESS`, `MULTIAPPEND`, `LITERAL+`, `LITERAL-`, `BINARY`,
-  `XLIST` (Google extension; client falls back to LIST + attributes).
-  Plain `APPEND` is base IMAP4rev1, not a capability, and is served
-  (see "Mutation surface").
-- `SPECIAL-USE` is not advertised; the per-folder attribute flags
-  (`\Sent`, `\Trash`, etc.) are emitted on LIST regardless.
+| Command | How to supply the identity |
+|---|---|
+| `LOGIN user password` | Use ordinary IMAP strings, including quoted strings or literals. |
+| `AUTHENTICATE PLAIN` | Base64 of `\0user\0password`, with NUL separators. |
+| `AUTHENTICATE LOGIN` | Answer `+ VXNlcm5hbWU6` and `+ UGFzc3dvcmQ6` with separate base64 username and password lines. An initial username skips the first prompt. Invalid base64 gets `BAD`. |
+| `AUTHENTICATE XOAUTH2` or `OAUTHBEARER` | Base64 of the SASL data. An `auth=Bearer <token>` field for a declared account takes priority. Otherwise the mock tries `user=...` or `n,a=...,` in the `\x01`-separated fields. |
+
+Send the initial SASL response on the command line or wait for a
+continuation (`+` for PLAIN and the bearer mechanisms). A `*` response
+to a prompt cancels with tagged `BAD`. An unsupported mechanism gets
+`NO`. Account selection happens once. Invalidating a token leaves an
+open session bound to its account. See [OAuth](oauth.md).
+
+Use the reserved password for failure tests. The mock can accept a
+malformed LOGIN or invalid PLAIN or bearer data on the primary account.
 
 ## Folder listing
 
-- `LIST "" "*"` lists personal folders.
-- List other-user and shared namespaces with
-  `LIST "" "{prefix}*"` for each prefix from NAMESPACE. The mock serves the
-  other-users prefix `#user/`: a `LIST "" "#user/*"` enumerates
-  mailboxes other accounts have shared with the authenticated one
-  (fixture `[[acl]]` grants), projected as `#user/<owner>/<path>`. A
-  bare `LIST "" "*"` stays personal-only. See "Shared folders" below.
-- A nonempty reference names a hierarchy level. LIST adds a trailing
-  `/` if needed and matches the reference literally, treating a leading
-  `/` in the relative pattern as the joining delimiter. A pattern
-  beginning with `#user/` overrides the reference. Shared paths are
-  considered only when the resulting search starts explicitly in
-  `#user/`. An empty pattern reports the delimiter and the reference's
-  advertised namespace root (`""` for personal, `#user/` for other users).
-- In the pattern, `*` matches zero or more characters across delimiters
-  and `%` matches zero or more characters within a level. A trailing
-  `%` also returns matching levels inferred from visible descendants
-  as `\Noselect` when they have no visible mailbox of their own.
-- The Inbox role anchors the path `INBOX`, including for its
-  descendants. Its stored parent still participates in ancestry
-  checks. Other names join mailbox components with `/`. A component
-  encodes a literal slash as `~2F` and a tilde as `~7E`. The root
-  names `INBOX` without the Inbox role and `#user` carry the prefix
-  `~00` to keep their addresses distinct. CREATE and RENAME take
-  these same component spellings after modified UTF-7 decoding. Path
-  matching folds ASCII case on the decoded path.
-- Untagged response: `* LIST (attributes) "/" name`.
-  - Attributes: RFC 6154 special-use flags (`\Sent`, `\Trash`,
-    `\Drafts`, `\Junk`, ...) from the mailbox role; the client matches
-    them case-insensitively and skips `\Noselect`.
-  - Delimiter: `/`.
-  - Name: modified UTF-7 (RFC 3501 sec 5.1.3). A literal ampersand is
-    spelled `&-`.
+`LIST "" "*"` returns personal mailboxes, including unsubscribed ones.
+For other accounts' grants, issue `LIST "" "#user/*"` separately.
+`NAMESPACE` reports one of these two layouts.
 
-## SELECT / EXAMINE / folder state
+```text
+* NAMESPACE (("" "/")) NIL NIL
+* NAMESPACE (("" "/")) (("#user/" "/")) NIL
+```
 
-- The mock accepts `SELECT` (read-write) and `EXAMINE` (read-only).
-  Both accept `(CONDSTORE)`, which enables CONDSTORE for the connection,
-  and `(QRESYNC (<uidvalidity> <modseq> [<known-uids> [<seq-match-data>]]))`.
-  A QRESYNC parameter before `ENABLE QRESYNC` returns `BAD` (RFC 7162
-  3.2.3). The mock validates seq-match-data and computes VANISHED from
-  UID history.
-  The client uses `EXAMINE` for sync (with QRESYNC and known UIDs when
-  it holds a baseline) and `SELECT` for mutations.
-  `uidvalidity` and `modseq` must be non-zero and `modseq` at most
-  2^63-1 (RFC 7162 section 7), and seq-match-data must be a
-  `(<known-seqs> <known-uids>)` pair with no `*`, each set written as
-  ascending, disjoint `lo:hi` ranges of non-zero numbers, the two
-  naming the same number of messages (RFC 7162 3.2.5.2 pairs them by
-  their Nth members). That canonical form is the mock's accepted
-  subset; anything else is `BAD`. The optional
-  known-UID set bounds both VANISHED and the changed-message FETCHes;
-  and a `uidvalidity` other than the mailbox's current one suppresses
-  both entirely (RFC 7162 3.2.5.1: the client's UIDs belong to a
-  previous incarnation).
-  An unknown select-param or any trailing junk replies `BAD`.
-- A SELECT / EXAMINE issued while a mailbox is selected closes it
-  first and says so with `* OK [CLOSED] previous mailbox closed`
-  before anything else it sends, even when the new mailbox then fails
-  to open (RFC 7162 3.2.11); it delimits the previous selection's rows from
-  the new one's.
-- Untagged responses parsed, in any order, until the tagged OK:
-  - `* <n> EXISTS` - total messages.
-  - `* OK [UIDVALIDITY <u32>]` - folder identity. Value: `Fixture::imap_uidvalidity`, see "Mailbox
-    incarnations" below.
-  - `* OK [UIDNEXT <u32>]` - predicted next UID.
-  - `* 0 RECENT` - always zero: the mock never sets `\Recent`.
-  - `* OK [HIGHESTMODSEQ <u64>]` - required for CONDSTORE/QRESYNC
-    paths. Value: `Fixture::imap_highestmodseq`
-    = the per-account change counter plus one, so it is `1` on a
-    never-mutated fixture and advances on every mutation. It is
-    account-wide by design, not per mailbox: it is always `>=` every
-    message `MODSEQ` in the mailbox and moves on every change to it,
-    expunges included, so no client misses a change; a change
-    elsewhere in the account only costs an empty `CHANGEDSINCE`
-    recheck (and lets a grantee see the owner's account activity
-    timing through a shared mailbox's value).
-  - `* VANISHED (EARLIER) <uids>` - emitted only when the client
-    opened with a `(QRESYNC (...))` parameter. Lists UIDs whose
-    history slot has retired to `None` (expunged / moved out /
-    destroyed), bounded to the client's known-UID set when supplied.
-  - `* <seq> FETCH (UID <u> FLAGS (...) MODSEQ (<m>))` - after the
-    VANISHED, one per live message whose `MODSEQ` is above the
-    parameter's `modseq` (the filter `UID FETCH (CHANGEDSINCE)`
-    applies), numbered in the mailbox as it now is (RFC 7162 3.2.5.1).
-    This includes flag-only changes. Modseq is kept per email, not per
-    mailbox copy, so a change to one mailbox's copy also reports the
-    others: an over-report, never a miss.
-  - `* FLAGS (\Seen \Flagged \Draft ...)` - supported flags.
-  - `* OK [PERMANENTFLAGS (\Seen \Flagged \* ...)]` - flags clients
-    can set/create. The `\*` token signals custom-keyword support
-    (`Flag::MayCreate` in `client/mod.rs`). Derived from the rights the
-    session holds on the mailbox (RFC 4314 section 4): `\Seen` with
-    `s`, `\Deleted` with `t`, `\Flagged` / `\Draft` / `\Answered` and
-    `\*` with `w`. A personal mailbox (owner rights) lists all of
-    them; an `EXAMINE` lists none (`PERMANENTFLAGS ()`).
-- `EXAMINE` opens the same mailbox read-only (RFC 3501 6.3.2) and
-  completes `OK [READ-ONLY] EXAMINE completed` whatever the rights.
-  Every write on the selection - `UID STORE`, `UID EXPUNGE`, `UID MOVE`
-  (into the selection itself too) - is refused with
-  `NO [READ-ONLY] <cmd> not permitted on a read-only (EXAMINE)
-  selection` and changes nothing. `UID COPY` writes only its target, so
-  it is not refused.
-- `SELECT`, `EXAMINE` and `STATUS` need the read right `r` (RFC 4314
-  section 4). Personal mailboxes always have it; a shared grant
-  without it answers `NO [NOPERM] <cmd> requires the read right
-  (requires "r", holds "...")`. Any failed SELECT / EXAMINE leaves the
-  connection with nothing selected.
-- `STATUS` resolves a name exactly as `SELECT` does, personal or
-  `#user/<owner>/<path>`, and reports a shared mailbox's counts and
-  `HIGHESTMODSEQ` from its owner's account, echoing the canonical
-  path. Resolution and every reported value come from one fixture
-  read.
+The second applies when there is an ACL grant, a scripted `acl_grant`
+or a non-personal account. It can appear even when the logged-in
+account sees no [shared folders](#shared-folders).
+
+- `LIST "" ""` returns the delimiter and the personal root as
+  `* LIST (\Noselect) "/" ""`. An empty pattern with a `#user/`
+  reference reports that root if advertised.
+- `*` matches across levels. `%` stays within one level. A trailing
+  `%` also exposes matching parents inferred from visible descendants
+  as `\Noselect` when the parent itself is absent or hidden.
+- A reference such as `LIST "Work" "%"` names a literal level. A
+  trailing slash on the reference or leading slash on the relative
+  pattern is optional. A pattern starting with `#user/` overrides the
+  reference.
+- Roles produce `\Inbox`, `\Archive`, `\Drafts`, `\Sent`, `\Trash`,
+  `\Junk` or `\Important` in `* LIST (attributes) "/" "path"`, even
+  without `SPECIAL-USE` in CAPABILITY. See [fixture controls](#fixture-controls)
+  for suppressing flags and adding child attributes.
+
+### Mailbox names
+
+Use the returned path in later commands. The Inbox role anchors `INBOX`
+and its descendants regardless of the fixture's display name. Other
+paths join names with `/`. A literal slash within a component becomes
+`~2F` and a tilde becomes `~7E`. At the root, a non-role name `INBOX`
+or a literal `#user` gets a `~00` prefix. The owner component in
+`#user/<owner>/<path>` also escapes slashes and tildes.
+
+Encode the resulting path in canonical modified UTF-7, including the
+LIST reference and pattern. For example, a single mailbox named
+`R&D/2026` appears as `"R&-D~2F2026"`. Invalid encodings get `BAD`.
+Path comparisons ignore ASCII case after decoding. LOGIN usernames
+and GETACL identifiers use ordinary IMAP strings.
+
+### Creating, renaming and deleting folders
+
+`CREATE`, `RENAME` and `DELETE` operate in the logged-in account's
+personal namespace. A shared grant cannot edit another account's tree.
+
+- `CREATE Work/Plans` needs an existing `Work` parent. The new mailbox
+  is subscribed and has no role. A trailing slash is ignored.
+- `RENAME Work/Plans Archive/Plans` moves the folder and its descendants.
+  The folder keeps its UIDs. The destination parent must exist and
+  cannot be the source or its descendant. Both CREATE and RENAME refuse
+  an occupied destination with `NO`.
+- `RENAME INBOX Saved` creates `Saved` and moves the messages there in
+  source UID order with new destination UIDs. INBOX keeps its children,
+  UIDVALIDITY and UIDNEXT. Its old UIDs retire. Memberships in other
+  folders survive.
+- `DELETE Work/Plans` removes the folder, its grants and its message
+  memberships, including unmarked mail. Messages with no other folder
+  disappear entirely. Deleting INBOX or a folder with children gets `NO`.
+
+## Opening a mailbox
+
+`STATUS INBOX (MESSAGES UNSEEN RECENT UIDNEXT UIDVALIDITY HIGHESTMODSEQ)`
+reads a folder without selecting it. Choose any subset of those items.
+The server returns known items in request order and skips unknown ones.
+`UNSEEN` here is a count.
+
+`SELECT INBOX` opens the folder for writes subject to
+[access rights](#shared-folders). `EXAMINE INBOX` always opens it
+read-only. Both report the following before the tagged `OK [READ-WRITE]`
+or `OK [READ-ONLY]`.
+
+| Response | Meaning |
+|---|---|
+| `* n EXISTS` and `* 0 RECENT` | Total messages, including those marked `\Deleted`. The mock never assigns `\Recent`. |
+| `* FLAGS (...)` and `* OK [PERMANENTFLAGS (...)]` | Supported system flags and the flags this session may change. `\*` allows custom keywords. EXAMINE gives `PERMANENTFLAGS ()`. |
+| `* OK [UNSEEN n]` | Sequence number of the first unread message. Omitted if none are unread. |
+| `* OK [UIDVALIDITY n]` and `* OK [UIDNEXT n]` | Mailbox identity for cached UIDs and the next UID to assign. |
+| `* OK [HIGHESTMODSEQ n]` | Current modification sequence of the owner account, even without CONDSTORE. |
+
+A replacement SELECT or EXAMINE sends `* OK [CLOSED] previous mailbox closed`
+before opening the new folder. Even malformed or refused attempts leave
+nothing selected. To leave a selection without expunging, select or
+examine another folder, or use `LOGOUT`. [CLOSE](#close-and-uid-expunge)
+can remove mail.
+
+### UIDs and sequence numbers
+
+Initial UIDs start at 1 in email declaration order within each mailbox.
+Each addition gets the next UID. Removing a message leaves a gap.
+UIDNEXT never falls within a mailbox incarnation. Sequence numbers
+count live messages in ascending UID order starting at 1 and can shift
+after removals.
+
+Use a positive number, a comma-separated set or inclusive ranges,
+for example `1,4:7,9:*`. Either endpoint can be `*`, the last live UID
+(UIDNEXT in an empty folder). The server substitutes it before ordering
+the endpoints. Thus `4:2` equals `2:4` and `99:*` still matches UID 3
+if 3 is the last UID. A missing UID contributes no message.
+
+## UID SEARCH
+
+`UID SEARCH UNSEEN OR FROM "alice" SUBJECT "review"` finds unread
+messages matching either string. Adjacent keys mean AND. Use `NOT`
+with one key, `OR` with two, and parentheses to group keys. The reply
+lists UIDs in ascending order, for example `* SEARCH 2 5`, or just
+`* SEARCH` for no matches.
+
+| Keys | What matches |
+|---|---|
+| `ALL`, `OLD` | All live messages. `NEW` and `RECENT` match nothing. |
+| `SEEN`, `ANSWERED`, `DELETED`, `DRAFT`, `FLAGGED` | Messages carrying that flag. Prefix with `UN` to invert. |
+| `KEYWORD atom`, `UNKEYWORD atom` | Presence or absence of a keyword, ignoring ASCII case. |
+| `UID 4:7`, `4:7` | The first filters by UID. A bare set filters by sequence number even in UID SEARCH, and its `*` means the last sequence number. |
+| `FROM`, `TO`, `CC`, `BCC`, `SUBJECT`, `HEADER field string` | A substring of the unfolded header value. `HEADER X-Test ""` checks for the field's presence. |
+| `BODY string`, `TEXT string` | A substring of the body or of the entire message, respectively. |
+| `LARGER n`, `SMALLER n` | Strict comparison with `RFC822.SIZE` in octets. |
+| `BEFORE`, `ON`, `SINCE` | INTERNALDATE in UTC, compared with a date such as `15-Jan-2026`. SINCE includes that day. |
+| `SENTBEFORE`, `SENTON`, `SENTSINCE` | The date in the message's Date header in its own offset. A missing or unparseable date never matches. |
+
+Content searches use the message as served by `BODY[]`, including raw
+fixtures. Matching ignores case and treats invalid UTF-8 lossily.
+The server does no MIME transfer decoding or RFC 2047 decoding for
+search. To find attachments, inspect `BODYSTRUCTURE` on candidate UIDs.
+
+An optional leading `CHARSET US-ASCII` or `CHARSET UTF-8` is accepted.
+Other charsets get `NO [BADCHARSET (US-ASCII UTF-8)]`. Unknown keys,
+missing operands and empty criteria get `BAD`. There is no `MODSEQ`
+search key, `RETURN` clause, ESEARCH or thread search.
+
+## UID FETCH
+
+`UID FETCH 1:* (UID FLAGS INTERNALDATE RFC822.SIZE ENVELOPE)` returns
+one requested row per matching message. In `* 1 FETCH (UID 2 ...)`,
+1 is the current sequence number. The server prepends UID if omitted
+and otherwise keeps the requested order. Duplicate attributes collapse.
+Extra [unsolicited rows](#selected-mailbox-updates) can precede the
+requested rows.
+
+- `INTERNALDATE` comes from `received_at`. `ENVELOPE` uses the email's
+  structured fields, including `sent_at`. Sender and a missing Reply-To
+  default to From. A raw header override can therefore differ from
+  the envelope.
+- `RFC822.SIZE` counts the octets returned by `BODY[]`. `BODYSTRUCTURE`
+  describes the MIME parts. `MODSEQ` supplies the message's
+  [modification sequence](#condstore-and-qresync).
+- Unknown attributes reject the whole request with `BAD`. Use explicit
+  items. The `ALL`, `FAST` and `FULL` macros and bare `BODY` are unsupported.
+
+### Message bodies
+
+Both `BODY[...]` and `BODY.PEEK[...]` return literals labelled
+`BODY[...]`. **Neither sets `\Seen` in this mock.** Use UID STORE to
+mark mail read. The `RFC822` aliases below return the same bytes under
+their own names.
+
+| Fetch item | Bytes |
+|---|---|
+| `BODY[]` or `RFC822` | Complete RFC 822 message |
+| `BODY[HEADER]` or `RFC822.HEADER` | Header block including its terminating blank line, if present |
+| `BODY[TEXT]` or `RFC822.TEXT` | Everything after that blank line |
+| `BODY[HEADER.FIELDS (From Subject)]` | Only the named top-level fields and the terminating blank line |
+| `BODY[HEADER.FIELDS.NOT (Received)]` | All other top-level fields and the terminating blank line |
+| `BODY[1.2]` | Transfer-encoded leaf payload or framed body of a nested multipart |
+| `BODY[1.2.MIME]` | That part's MIME header block including its blank line |
+
+Header names can be atoms, quoted strings or literals. Matching ignores
+case. The response uppercases the requested names and preserves field
+order, repeated fields and folded lines in the literal.
+
+Part paths start at 1. A single leaf has section `1`. With both
+`body_text` and `body_html`, the message is `multipart/alternative`
+with plain text first. With attachments, `multipart/mixed` wraps the
+body as part 1, then each attachment in order. With both body formats
+and one attachment, fetch `1.1` for plain text, `1.2` for HTML and `2`
+for the attachment. Structured multipart boundaries depend only on
+content. A missing part returns `NIL`.
+
+For [parsed mail](../fixture-format.md#parsed-rfc-822-messages),
+including APPEND, part reads preserve original boundaries and transfer
+encodings. For the [opaque `body_raw_bytes` override](../fixture-format.md#cross-protocol-raw-bytes-escape-hatch),
+BODYSTRUCTURE describes one text/plain leaf of the full raw size.
+`BODY[1]` returns the text after the header block and `BODY[1.MIME]`
+returns the raw header block. Other numbered paths return `NIL`.
+Without a blank line, the entire raw block counts as headers.
+
+Append `<offset.count>` to any supported BODY or BODY.PEEK section
+to read part of it. For example, `BODY.PEEK[2]<512.256>` returns
+`BODY[2]<512>` and up to 256 octets beginning at zero-based offset 512
+of part 2. Both numbers are unsigned 32-bit decimals. Count must start
+with a nonzero digit. At or past EOF the literal has length zero.
+A missing part still yields `NIL` with the requested origin.
+Malformed ranges and ranges on RFC822 aliases get `BAD`.
+
+## Changing messages
+
+Writes affect the running fixture across connections and protocols.
+For tests that expect a clean baseline, see [reset between runs](../orchestration.md#reset-between-runs).
+
+### UID STORE
+
+`UID STORE 1:3 +FLAGS (\Seen review)` adds flags. Use `-FLAGS` to
+remove them or `FLAGS` to replace the writable set. `FLAGS ()` clears
+it. Use the following keywords in your fixture.
+
+| IMAP flag | Fixture keyword | Required right |
+|---|---|---|
+| `\Seen` | `$seen` | `s` |
+| `\Deleted` | `$deleted` | `t` |
+| `\Flagged` | `$flagged` | `w` |
+| `\Draft` | `$draft` | `w` |
+| `\Answered` | `$answered` | `w` |
+| Custom atom, e.g. `review` | Same spelling | `w` |
+
+IMAP recognizes the five system keywords in fixtures regardless of
+ASCII case. STORE and APPEND accept both columns as flag names.
+Unknown backslash flags including `\Recent` and invalid keyword atoms
+get `BAD`. STORE compares custom keywords by exact spelling, while
+SEARCH ignores ASCII case.
+
+STORE reports each applied message with `* n FETCH (UID u FLAGS (...))`.
+Append `.SILENT` to the operation to suppress these flags. With
+CONDSTORE enabled, STORE reports `MODSEQ` even with `.SILENT`.
+
+For a conditional write, use
+`UID STORE 1:3 (UNCHANGEDSINCE 5) +FLAGS (\Seen)`. Messages with
+MODSEQ above 5 stay untouched. The tagged `OK [MODIFIED <uids>]`
+identifies skipped UIDs. Other matches still receive the change.
+
+### CLOSE and UID EXPUNGE
+
+Marking a message `\Deleted` leaves it searchable and fetchable over
+IMAP. It already hides the email from JMAP. Choose the removal command
+according to whether you want to keep the selection open.
+
+| Command | Effect |
+|---|---|
+| `UID EXPUNGE 2:5` | Removes marked messages in that UID set and keeps the mailbox open. Requires `e`. |
+| `CLOSE` | Removes **all** marked messages in the selected mailbox, including marks from other sessions, then returns to authenticated state. With EXAMINE or without the current `e` right it succeeds without removing anything. |
+| Replacement `SELECT`, `EXAMINE` or `LOGOUT` | Ends the selection without expunging. |
+
+Removal retires the UID in this mailbox. The email disappears entirely
+only when it loses its last membership. A surviving membership keeps
+its UID and the shared `\Deleted` flag.
+
+UID EXPUNGE reports removals as `* n EXPUNGE` in descending sequence
+order. After `ENABLE QRESYNC` it sends `* VANISHED <uids>` instead,
+with `[HIGHESTMODSEQ n]` on the tagged OK if anything was removed.
+
+CLOSE sends no EXPUNGE, VANISHED or updated HIGHESTMODSEQ to the closing
+session ([RFC 3501 section 6.4.2](https://www.rfc-editor.org/rfc/rfc3501#section-6.4.2),
+[RFC 7162 section 3.2.8](https://www.rfc-editor.org/rfc/rfc7162#section-3.2.8)).
+Other sessions see the removals on their next update. CLOSE
+with arguments or without a selection gets `BAD`. For example, after
+LOGIN and SELECT INBOX on a fresh `imap-small.toml` connection,
+without CONDSTORE, the exchange is
+
+```text
+C: c UID STORE 1 +FLAGS.SILENT (\Deleted)
+S: c OK UID STORE completed
+C: d CLOSE
+S: d OK CLOSE completed
+C: e STATUS INBOX (MESSAGES UIDNEXT HIGHESTMODSEQ)
+S: * STATUS "INBOX" (MESSAGES 1 UIDNEXT 3 HIGHESTMODSEQ 3)
+S: e OK STATUS completed
+```
+
+### UID COPY and UID MOVE
+
+`UID COPY 1:3 Archive` leaves the source in place.
+`UID MOVE 1:3 Archive` removes it from the source without requiring a
+prior STORE. The destination can be personal or shared.
+
+- **Same owner.** COPY adds a mailbox membership to the same email.
+  Flags are shared across memberships. A repeat copy to a folder
+  already holding the message assigns no UID. MOVE to such a folder
+  keeps and reports the existing destination UID. Moving into the
+  selected folder itself is a no-op.
+- **Different owners.** The target receives an independent message
+  with a new id, the same content and INTERNALDATE, new attachment
+  blob ids, threading in the destination account and only the flags
+  the caller can set there. MOVE then removes the source membership.
+
+`[COPYUID <destination UIDVALIDITY> <source UIDs> <destination UIDs>]`
+pairs UIDs positionally in ascending source order. COPY includes it on
+the tagged OK for newly assigned UIDs. MOVE sends it in an untagged OK
+before reporting source removals as EXPUNGE or VANISHED. Both omit
+COPYUID if the caller lacks `r` on the target or there are no pairs.
+A MOVE that moved mail includes the source's updated HIGHESTMODSEQ
+on its tagged OK even without QRESYNC.
+
+### APPEND
+
+`APPEND <mailbox> [(<flags>)] ["<date-time>"] <literal>` files one
+message in the named folder. You can append after login, including
+while examining a mailbox. Use a quoted date such as
+`"15-Jan-2026 12:00:00 +0100"` to set INTERNALDATE. Otherwise it
+defaults to the latest received timestamp across the fixture, or
+`2026-01-01T00:00:00Z` if there is no mail.
+
+The owning account gets a new email with only the flags the caller
+can set there. The tagged OK includes `[APPENDUID <UIDVALIDITY> <UID>]`
+when the caller has `r` on the target. Appending to the open mailbox
+announces the new EXISTS total before that OK.
+
+The message [literal](#literals) can carry non-UTF-8 bytes. The server
+preserves them in `BODY[]`. NUL, extra data after the message or an
+invalid date-time gets `BAD`. The limit is 26,214,400 octets (25 MiB).
+A larger synchronizing message gets `NO [TOOBIG]` instead of a continuation.
+
+## Shared folders
+
+Grant access by fixture id, then address the folder over IMAP by
+account name and mailbox path. For example, in
+`fixtures/imap-shared-copy.toml` this grant lets Alice read Bob's INBOX.
+
+```toml
+[[acl]]
+mailbox_id = "mbx-bob-inbox"
+identifier = "account-alice"
+rights = "lr"
+```
+
+Log in as `alice@example.com` and try
+
+```text
+b LIST "" "#user/*"
+c MYRIGHTS "#user/bob@example.com/INBOX"
+d SELECT "#user/bob@example.com/INBOX"
+e UID COPY 1 INBOX
+```
+
+The source is Bob's read-only folder. The destination is Alice's
+personal INBOX. While Bob's mailbox is open, SEARCH, FETCH, IDLE,
+UIDs, counts and modification sequences all refer to Bob's mail.
+
+### Rights by operation
+
+`MYRIGHTS` reports the current grant or `NO` for an unknown or
+inaccessible name. The owner holds `lrswipkxtea`. A grant defaults to
+`lr`. See [fixture ACLs](../fixture-format.md#shared-folder-acls-optional).
+
+| Operation | Rights checked |
+|---|---|
+| LIST | `l` for lookup. A grant without it stays hidden but may be usable by name. |
+| SELECT, EXAMINE, STATUS | `r` to read |
+| GETACL | `l` and `a`. Without lookup, the result is the same `NO` as for an unknown folder. Without administer but with lookup, it is `NO [NOPERM]`. |
+| UID STORE | `s` for Seen, `t` for Deleted, `w` for other flags and keywords |
+| UID EXPUNGE, removal by CLOSE | `e` to expunge. Without it, UID EXPUNGE gets `NO [NOPERM]` and CLOSE succeeds without removal ([RFC 4314 section 4](https://www.rfc-editor.org/rfc/rfc4314#section-4)). |
+| APPEND, UID COPY | `i` on the target. COPY works from a read-only source. |
+| UID MOVE | `t` and `e` on the source, `i` on the target. A move into the source itself needs only `i`. |
+
+GETACL lists the owner's account name and full rights first, then
+grantee names and rights in grant order. `SETACL`, `DELETEACL` and
+`LISTRIGHTS` are unsupported. The mock accepts `p`, `k` and `x` in
+grants but offers no shared-folder posting or tree-editing commands
+that use them.
+
+SELECT reports `READ-WRITE` when the viewer has any of `i`, `w`, `s`,
+`e` or `t`. An insert-only `lri` grant therefore gives `READ-WRITE`
+with `PERMANENTFLAGS ()`. EXAMINE refuses UID STORE, UID EXPUNGE and
+UID MOVE (including a move into the same mailbox) with `NO [READ-ONLY]`.
+
+With partial rights, STORE applies the permitted changes. A replacement
+retains flags the caller cannot remove. A nonempty `+FLAGS` or `-FLAGS`
+request with no permitted flags gets `NO [NOPERM]`. Replacement gets
+that refusal if the caller holds none of `s`, `t` and `w`. In
+`fixtures/imap-rights.toml`, try replacing the flags of Bob's Projects
+message as Alice. The `lrs` grant lets her change `\Seen` and keeps
+the existing `\Flagged`.
+
+SELECT, EXAMINE and STATUS return `NO` for an unknown mailbox and
+`NO [NOPERM]` for a real shared path without a grant or without `r`.
+APPEND, COPY and MOVE give `NO [TRYCREATE]` for an unknown target and
+`NO [NOPERM]` for a shared target without a grant. For COPY and MOVE
+the server resolves the target, checks the source, then checks insert
+access on the target.
+
+### Changing access mid-session
+
+Use `fixtures/imap-acl-lifecycle.toml`. Log in as Alice, then
+[advance the script](../orchestration.md#advance-a-script) with
+`POST /test/fixture/step` on the JMAP port. The `grant-projects` step
+adds Bob's Projects folder to Alice's listing. The `revoke-inbox` step
+removes his INBOX. Both accounts' state advances on a grant or revoke.
+
+The server checks write rights live. On an open selection it reports
+changes to `PERMANENTFLAGS` and then to `READ-WRITE` or `READ-ONLY`
+before the next command or during IDLE. Only changed values appear.
+Read access lasts for the open selection, so FETCH, SEARCH and IDLE
+continue after revocation. Selecting the folder again gives
+`NO [NOPERM] SELECT access revoked`.
 
 ## Selected mailbox updates
 
-After `SELECT` or `EXAMINE`, use `NOOP` to poll for changes. Other
-commands that keep the mailbox open also report pending changes,
-including `UID FETCH`, `UID STORE` and `UID MOVE`. The server waits for
-a complete command, including any literals. During `IDLE` it checks
-after `+ idling`, on each wake and once more at `DONE`. All of these
-checks share the same per-connection view.
+After SELECT or EXAMINE, poll with `NOOP` or issue `IDLE` and wait for
+`+ idling`. Send an untagged `DONE` line to finish. The server checks
+for updates after the continuation, on wakes from changes to the
+owner's account and again at DONE, then replies `OK IDLE terminated`
+with the original tag. IDLE without a selection gets `BAD`.
 
-The server compares the mailbox with the last view it announced.
-Several changes can coalesce into one report, in this order.
+Several changes can combine into one report. The server sends them
+in this order.
 
-1. Removals use `* n EXPUNGE` in descending order of the old sequence
-   numbers, or `* VANISHED <uids>` after `ENABLE QRESYNC`. A message
-   that arrived and disappeared between checks never counts as a
-   live removal.
-2. Arrivals produce `* n EXISTS` with the new total, even when it
-   equals the old total because messages also left. Any membership
-   change produces `* 0 RECENT`. The mock never assigns `\Recent`.
-3. For each surviving message whose modseq advanced, the server
-   sends `* n FETCH (UID u FLAGS (...))` using the resulting sequence
-   numbers. With CONDSTORE enabled this includes `MODSEQ`. As with
-   `CHANGEDSINCE`, an update to another copy of the same email can
-   advance its modseq. Fetch an arrival to get its flags.
+1. Removals of previously announced messages give `* n EXPUNGE` in
+   descending sequence order, or `* VANISHED <uids>` with QRESYNC.
+   An arrival that disappeared between checks produces neither.
+2. Arrivals give `* n EXISTS` with the new total, even if simultaneous
+   removals kept that total unchanged. Any reported membership change
+   also gives `* 0 RECENT`.
+3. Surviving messages whose MODSEQ advanced give `* n FETCH (UID u FLAGS (...))`
+   with the resulting sequence numbers and, with CONDSTORE, MODSEQ.
+   Fetch arrivals separately for their flags.
 
 For example, if UID 1 leaves a two-message mailbox and another client
-flags UID 2, a polling session can see
+flags UID 2, a polling connection can see
 
 ```text
 C: a NOOP
@@ -268,627 +533,204 @@ C: b NOOP
 S: b OK NOOP completed
 ```
 
-UID commands take the report and their own message positions from
-one fixture snapshot. The report precedes the command's numbered
-responses. A solicited `VANISHED (EARLIER)` comes before any FETCH
-(RFC 7162 section 3.2.6). It describes history and never changes the
-session count. The same UID can also appear in a live `VANISHED`,
-which decrements the count once.
+Other commands that keep a selection open can report changes too.
+The server waits for a complete command, including literals. UID
+commands use the same numbering for pending updates and their own
+results. Updates precede the command's numbered responses, even for
+`.SILENT` STORE. An unsolicited FETCH can be outside the requested
+UID set or duplicate a requested UID with different attributes. The
+next poll skips the session's own STORE, COPY, MOVE and EXPUNGE effects.
 
-Unsolicited FETCH rows are independent of the command's UID set and
-attributes. A changed message may also have a solicited row in the
-same response. A STORE reports pending external changes before its
-own results, even for `.SILENT`. The next poll or IDLE skips the
-session's own STORE, COPY, MOVE and EXPUNGE effects. An APPEND to
-the selected mailbox announces the new total before the tagged OK.
+A UID SEARCH with a bare sequence set anywhere in its criteria defers
+removals until the next command that permits them. Removed messages
+keep their announced positions but cannot match. Arrivals and flag
+updates use that same numbering. A `UID <set>` criterion alone allows
+immediate removal reports.
 
-A `UID SEARCH` with a bare sequence set anywhere in its criteria
-defers removals until the next command that permits them (RFC 7162
-section 3.2.10.2). Removed slots keep their announced positions but
-cannot match. Arrivals and flag updates use that same numbering.
-A `UID <set>` criterion alone imposes no such restriction.
+## CONDSTORE and QRESYNC
 
-`CLOSE`, `LOGOUT` and a replacement `SELECT` or `EXAMINE` discard the
-old message view. A Lua override that supplies just a tagged reply
-to `UID FETCH` leaves changes pending for the next check.
+HIGHESTMODSEQ starts at 1 and advances with the owning account's state.
+An unrelated change elsewhere in that account can produce an empty
+recheck. A message's MODSEQ starts at 1 for baseline mail and reflects
+its last creation or update. The same email in multiple mailboxes
+shares a MODSEQ, so a change in one folder can cause flag reports in
+another.
 
-## Inventory and message FETCH
+### Fetching changes
 
-The mock serves one solicited FETCH row per matched UID. Batch size is the
-client's UID set. The mock also supports
-`INTERNALDATE` for the server timestamp and `BODY.PEEK[]` for the
-whole RFC 822 message without setting `\Seen`. A transcript can combine them as
-`UID FETCH 1:* (UID FLAGS INTERNALDATE BODY.PEEK[])`.
+`UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE 5)` returns live matches
+with MODSEQ strictly above 5. Use parentheses around the attributes
+when supplying modifiers. CHANGEDSINCE adds MODSEQ to requested rows
+automatically. Without it, request MODSEQ explicitly to receive it in
+solicited FETCH rows.
 
-- `ENVELOPE` is rendered by `render_envelope` in `src/imap.rs`.
-- The mock emits a nonzero per-message `MODSEQ (<n>)`.
-  `Fixture::email_modseq` resolves to
-  the change-log counter of the email's last create/update plus one
-  (baseline 1 for an email untouched since load). It is kept per
-  account outside the bounded transition ring, so it never falls
-  back to the baseline when the change that set it is evicted. On a never-mutated
-  fixture every message reports `MODSEQ (1)`, matching the baseline
-  `HIGHESTMODSEQ 1`; after a mutation the touched message's modseq
-  advances. When `CHANGEDSINCE` is present the mock also auto-appends
-  `MODSEQ` to the response even if the client did not list it
-  (RFC 7162 3.1.4.1).
-- `BODY.PEEK[]<offset.count>` returns partial `BODY[]<offset>` data.
-  RFC 3501 6.4.8 / RFC 9051 6.4.9 require the UID
-  data item in every FETCH response a UID command causes, so the mock
-  always emits `UID` first, listed or not.
-- A session with QRESYNC enabled can request the VANISHED modifier,
-  `(CHANGEDSINCE <n> VANISHED)` (RFC 7162 3.2.6). The mock
-  answers expunged UIDs in the set with `* VANISHED (EARLIER) <uids>`
-  ahead of the FETCH responses (it keeps no per-expunge modseq, so it
-  over-reports every retired slot in the set, which the RFC permits).
-  VANISHED without QRESYNC enabled replies `BAD`. Likewise `UID
-  EXPUNGE` under QRESYNC reports `* VANISHED <uids>` rather than
-  `* <seq> EXPUNGE` (RFC 7162 3.2.10), and when it removed anything
-  its tagged OK carries `[HIGHESTMODSEQ <n>]` (RFC 7162 3.2.9; the
-  same account-wide value `UID MOVE` reports).
+Any of the following enables CONDSTORE for the rest of the connection.
 
-An unknown FETCH attr makes `parse_fetch_attrs` return `None` and the
-whole `UID FETCH` replies `BAD`, so every attribute the client's
-inventory FETCH names must be parsed.
+- `ENABLE CONDSTORE` or `ENABLE QRESYNC`
+- SELECT or EXAMINE with `(CONDSTORE)` or a QRESYNC parameter
+- UID FETCH with MODSEQ or CHANGEDSINCE
+- UID STORE with UNCHANGEDSINCE
+- STATUS requesting HIGHESTMODSEQ
 
-### Message bodies
+`ENABLE` lists recognized extensions in `* ENABLED` and ignores unknown
+ones. Enabling QRESYNC changes live removal reports to VANISHED for
+the rest of the connection.
 
-A structured email's bytes come from the one MIME tree in
-`src/mime.rs`, shared with the Gmail payload (and, through
-`assembled_rfc822`, Graph `$value` and the JMAP `blob-<id>` download):
-a text/plain leaf, a text/html leaf, or `multipart/alternative` of
-plain then HTML when both are stored, nested as the first child of
-`multipart/mixed` when the email has attachments. Every multipart's
-boundary (`=_saehrimnir_<24 hex>_=`) is minted bottom-up from a
-SHA-256 of its subtype and rendered children, never an id, and
-re-minted until no child contains its delimiter; so two messages with
-the same content render the same bytes. `BODYSTRUCTURE` mirrors the
-tree (each multipart with its own `BOUNDARY`), and `BODY[section]` /
-`BODY[section.MIME]` take dotted paths (`1`, `1.2`): a leaf's section
-is its transfer-encoded payload, a nested multipart's its framed body,
-and for a single-leaf message `1` is the body itself. A path the tree
-does not hold answers `NIL`. The client hydrates through `BODY.PEEK[]`
-and reads `BODYSTRUCTURE` for its attachment search filter. Parsed RFC 822 mail uses the
-same part tree with its original MIME boundaries, transfer encodings
-and part slices. The opaque `body_raw_bytes` fixture override
-answers `BODYSTRUCTURE` with one text/plain leaf and only section `1`
-(see `docs/fixture-format.md`).
+### Resuming a cached mailbox
 
-Top-level `BODY[HEADER.FIELDS (Name ...)]` and
-`BODY[HEADER.FIELDS.NOT (Name ...)]` select or omit case-insensitive
-header names, each an atom, a quoted string or a literal. They preserve
-field order, repeated fields and folded lines. The response echoes the
-names upper-cased, as atoms where they fit and as strings otherwise.
-The `BODY.PEEK` forms return the same section names and bytes.
+After login, enable QRESYNC before using either the selection parameter
+or the FETCH modifier VANISHED. Otherwise the command gets `BAD`.
+For a client that cached UIDVALIDITY 1, HIGHESTMODSEQ 5 and UIDs 1 to 9,
+try
 
-Every header fetch (`BODY[HEADER]`, the `HEADER.FIELDS` forms,
-`RFC822.HEADER` and `BODY[section.MIME]`) includes the blank line that
-ends the header block (RFC 9051 section 6.4.5), so `BODY[HEADER]`
-followed by `BODY[TEXT]` is exactly `BODY[]`. A raw message with no
-blank line has none to include.
+```text
+b ENABLE QRESYNC
+c SELECT INBOX (QRESYNC (1 5 1:9))
+d UID SEARCH ALL
+```
 
-Every supported `BODY[...]` and `BODY.PEEK[...]` section accepts
-`<offset.count>` (RFC 3501 sections 6.4.5 and 9). The offset is a
-zero-based unsigned 32-bit octet position and the count is a positive
-unsigned 32-bit decimal with a nonzero first digit. The response names
-the requested origin as `BODY[section]<offset>` and serves up to
-`count` octets of that section's usual bytes. Offsets at or beyond EOF
-yield a zero-length literal. A missing MIME section yields `NIL` under
-the requested section and origin. Malformed ranges and partial suffixes
-on `RFC822` aliases cause `BAD`. The mock returns `RFC822`,
-`RFC822.HEADER` and `RFC822.TEXT` under their own response names, with
-the same literal bytes as `BODY[]`, `BODY[HEADER]` and `BODY[TEXT]`,
-respectively. A FETCH can request both names for a section.
+With a matching UIDVALIDITY, the server sends `* VANISHED (EARLIER)`
+for retired UIDs, then FETCH rows with UID, FLAGS and MODSEQ for
+live messages changed since 5. The optional known-UID set restricts
+**both** reports. Use UID SEARCH ALL to discover new UIDs outside
+that set. A different UIDVALIDITY suppresses both reports. Rebuild
+the cache for the new mailbox.
 
-## Message fetching - delta / CONDSTORE
+The same parameter works with EXAMINE. UIDVALIDITY and MODSEQ must be
+nonzero, with MODSEQ at most 2^63-1. A known-UID set cannot contain
+`*`. Optional sequence match data `(<known-seqs> <known-uids>)`
+requires ascending, disjoint numbers or ranges, no stars and equal
+member counts. The server validates these sets but uses its own UID
+history for removals. Malformed or unknown select parameters get `BAD`.
 
-- `UID SEARCH UID <lo>:<hi>` enumerates live UIDs within a window.
-- `UID FETCH 1:* (UID FLAGS MODSEQ) (CHANGEDSINCE <modseq>)` returns
-  messages whose modseq exceeds the given value.
-- `SELECT (QRESYNC (...))` reports changed FETCH rows and earlier removals.
-  `UID SEARCH ALL` returns current membership.
-
-## Search / UID SEARCH
-
-Supported UID SEARCH criteria
-
-- `ALL` enumerates live UIDs and is also the default message filter.
-  `UID <set>` covers numeric polling windows, subdivided inventory
-  searches and existence checks for a set of individual UIDs.
-- Message filters compile `FROM`, `SUBJECT`, `BODY`, `KEYWORD <atom>`
-  and the unquoted dates `SENTSINCE` and `SENTBEFORE`. A recipient
-  filter expands to `OR (TO "x") (OR (CC "x") (BCC "x"))`. Compound
-  filters use nested `NOT`, `OR` and parenthesised groups. The caller
-  can also supply raw criteria. Attachment filters get candidate
-  UIDs through SEARCH and inspect `BODYSTRUCTURE`.
-- The mock advertises `UIDPLUS`, so `UID EXPUNGE` is available. ESEARCH
-  (`RETURN (MAX)`), `THREADID` / `X-GM-THRID` and `UID THREAD` are not
-  advertised and not served.
-
-The mock parses the RFC 3501 6.4.4 grammar: an optional
-`CHARSET <astring>` (`US-ASCII` / `UTF-8`; any other is
-`NO [BADCHARSET (US-ASCII UTF-8)]`) then one or more keys, AND-ed, with
-`NOT`, `OR` and parenthesised lists nesting. Keys: `ALL`, `OLD` (=
-ALL), `NEW` / `RECENT` (match nothing: the mock reports no `\Recent`),
-`ANSWERED` / `DELETED` / `DRAFT` / `FLAGGED` / `SEEN` and their `UN`
-forms, `KEYWORD` / `UNKEYWORD`, `FROM` / `TO` / `CC` / `BCC` /
-`SUBJECT` / `HEADER <field> <string>`, `BODY`, `TEXT`, `BEFORE` /
-`ON` / `SINCE`, `SENTBEFORE` / `SENTON` / `SENTSINCE`, `LARGER` /
-`SMALLER`, `UID <set>` and a bare `<sequence-set>`. Unknown keys, a
-missing operand and an empty criteria list are `BAD`. A string operand
-may be a client literal (`{n}`, see "Wire format strictness"). The
-client uses literals for typed operands with control characters and
-for non-ASCII operands in ASCII mode. Every content key reads the
-assembled RFC 822 bytes `UID FETCH BODY[]` serves (raw-bytes fixtures
-included): header
-keys match a case-insensitive substring of the unfolded field value
-(an empty string matches any message carrying the field), `BODY` the
-body, `TEXT` the whole message, `LARGER` / `SMALLER` its
-`RFC822.SIZE`; no MIME or RFC 2047 decoding is applied. `BEFORE` /
-`ON` / `SINCE` compare INTERNALDATE as a UTC date, the `SENT*` keys the
-`Date:` header's own date (no parseable `Date:`, no match). A bare set
-names SEQUENCE numbers even under `UID SEARCH` (its `*` is the last
-sequence number); only `UID <set>` names UIDs (its `*` is the last
-live UID, the sequence-set rule below). Every number in a set is
-non-zero. The response always lists UIDs.
-
-Response: untagged `* SEARCH uid1 uid2 ...` (space-separated, may be
-empty). The mock emits them in ascending UID order.
-
-## State persistence
-
-Every mailbox reports
-UIDVALIDITY 1 unless it is a recreated incarnation or had its UID
-space reset by the change script (both below), and the
-mock derives HIGHESTMODSEQ from the per-account change counter
-(`Fixture::imap_highestmodseq` = counter + 1), so each mutation that
-bumps the account's log (JMAP `Email/set`, IMAP `UID STORE`/`COPY`/
-`EXPUNGE`, change-script `email_*` ops) advances HIGHESTMODSEQ, and
-the per-message `MODSEQ` (`Fixture::email_modseq`) reflects each
-email's own last-change counter. A never-mutated fixture still
-reports `HIGHESTMODSEQ 1` / `MODSEQ (1)`, so byte-stable baseline
-snapshots are unchanged.
-
-UID stability (RFC 3501 §2.3.1.1): once assigned, a UID never
-refers to a different message in the same `(UIDVALIDITY, mailbox)`
-pair. The mock honours this by tracking
-`Fixture::mailbox_uid_history`: an insertion-ordered list of email
-ids per mailbox. Each new addition (load-time email declaration,
-JMAP `Email/set` create, change-script `EmailCreate`, `UID COPY`,
-`Email/set` mailboxIds add, change-script `EmailMove`) gets the
-next UID; deletions / moves-out flip the slot to a tombstone but
-the slot is NEVER reclaimed within one UIDVALIDITY. UIDNEXT (=
-history.len() + 1) only grows while the UIDVALIDITY holds. A mailbox
-that stays live gets a smaller UIDNEXT only from a UID-space reset,
-which moves the UIDVALIDITY with it (see "UID-space reset" below); a
-recreated mailbox starts a fresh UID space under its own new
-UIDVALIDITY ("Mailbox incarnations"). A delete or
-move therefore never shifts a sibling's UID.
+To request history on an open mailbox, use
+`UID FETCH 1:9 (FLAGS) (CHANGEDSINCE 5 VANISHED)`. In both forms,
+`VANISHED (EARLIER)` can include every retired UID in the set,
+even those removed before the supplied MODSEQ. It precedes FETCH
+rows and never decrements the session's message count. A live
+`VANISHED` can also name the same UID. Only the live report decrements
+the count.
 
 ### Mailbox incarnations
 
-A mailbox deleted and recreated under the same name must not let old
-`(UIDVALIDITY, UID)` names resolve (RFC 3501 2.3.1.1). The wire-visible
-rules (the ledger is `MailboxIncarnations` in `src/fixture.rs`):
+UIDVALIDITY defaults to 1. Deleting a mailbox and creating another at
+the same path gives a higher value. This also applies to paths vacated
+by renaming or moving a parent, including its children's paths.
+A mailbox arriving at an old path must exceed that path's previous
+UIDVALIDITY even if it keeps its own UIDs.
 
-- A mailbox that leaves a path (destroyed, renamed or re-parented away,
-  including through a parent's rename) records the UIDVALIDITY it held
-  against that path. Any later arrival at the path reports a value above
-  the path's high-water mark; a never-occupied path starts at 1.
-- A reissued mailbox id also reports a value above its last one. IMAP
-  `CREATE` after `DELETE` mints a new id, so it is a recreate by path.
-  Only a change script that authors a destroyed id again reuses an id:
-  the destroyed mailbox's UID history is dropped and UIDs restart at 1,
-  except when destroyed and recreated in one transition, where UIDs
-  continue past the old ones.
-- An ordinary RENAME keeps the mailbox's UIDs. A RENAME whose
-  destination parent is the source or one of its descendants is a
-  tagged `NO` and changes nothing.
-- RENAME INBOX creates the destination mailbox and moves the INBOX
-  messages there in source UID order with new destination UIDs. INBOX
-  keeps its identity, UIDVALIDITY, UIDNEXT and children, its old UIDs
-  are retired, and each moved message keeps its other-mailbox
-  memberships.
-- `STATUS (UIDVALIDITY)`, the SELECT / EXAMINE `[UIDVALIDITY]` code and
-  `COPYUID` all report the same value.
-- `POST /test/fixture/reset` rewinds the ledger with the fixture.
+Reusing a destroyed mailbox id in a script also raises UIDVALIDITY.
+UIDs restart at 1 if the destruction and recreation happen in separate
+steps. Within a single step they continue past the old assignments.
 
 ### UID-space reset
 
-The change script's `mailbox_reset_uids` op (see
-`docs/fixture-format.md`) models a server that rebuilds its index:
-same mailbox, new UIDVALIDITY (one above the higher of its own and the
-highest ever held at its path), live messages renumbered from 1 in their
-order, UIDNEXT n + 1. A QRESYNC SELECT naming the old UIDVALIDITY is
-ignored (RFC 7162 3.2.5.1), so no VANISHED spans the reset. Per-message
-MODSEQ is untouched. The step commits atomically, and the owner's state
-token advances, waking push and IDLE.
+Use `mailbox_reset_uids` in a [change script](../fixture-format.md#incremental-change-scripts)
+to simulate an index rebuild. It raises UIDVALIDITY and numbers live
+messages from 1 in order, leaving their MODSEQs alone. The owner's
+state advances. Try the first two steps in `fixtures/imap-uid-reset.toml`
+or its Lua equivalent.
+
+| INBOX | Live UIDs | UIDNEXT | UIDVALIDITY |
+|---|---|---|---|
+| Fresh fixture | 1, 2, 3 | 4 | 1 |
+| `expunge-middle` | 1, 3 | 4 | 1 |
+| `rebuild-inbox` | 1, 2 | 3 | 2 |
 
 ### Stale sessions and rewinds
 
-A session whose selected mailbox stops being the incarnation its SELECT
-announced (UIDVALIDITY advanced, mailbox deleted, or a
-`POST /test/fixture/reset` rewind) is ended with
-`* BYE selected mailbox changed incarnation` and closed (RFC 2683
-3.4.3). The check runs before every command, NOOP included, and again
-under the fixture guard each UID-resolving command uses; an idling
-session is closed on the wake the change sends. A session with nothing
-selected is left open. A rewind is caught even when it leaves
-UIDVALIDITY unchanged (the usual case: still 1). See `src/imap.rs`
-module docs for the mechanism.
+If a selected mailbox disappears or its UIDVALIDITY changes, the server
+sends `* BYE selected mailbox changed incarnation` and disconnects on
+the next command or IDLE wake. `POST /test/fixture/reset` also ends
+selected sessions this way even if UIDVALIDITY stays the same.
+Connections with nothing selected stay open.
 
-Across sessions the rewind is by default NOT an incarnation change: the
-baseline returns with its original UIDVALIDITYs, so post-reset
-transcripts match a fresh process. A client that reconnects holding its
-pre-reset UID cache would then see expunged UIDs return under the same
-UIDVALIDITY, so a harness must quiesce its consumer, clear its sync
-state, reset, then resume. With the opt-in `--uidvalidity-epoch`
-(`docs/orchestration.md`) every reported UIDVALIDITY is the ledger
-value plus the epoch, and reset moves the epoch to the run's high-water
-mark, so each rewound mailbox is a new incarnation a reconnecting client
-detects. If that would exceed `u32::MAX`, reset returns HTTP 409 and
+By default a [fixture reset](../orchestration.md#reset-between-runs)
+restores the original UIDs and UIDVALIDITYs. Stop syncing and clear
+the client's cache before resetting, or start the server with
+`--uidvalidity-epoch N`. That option adds an offset to reported
+UIDVALIDITYs and raises the offset on reset so reconnecting clients
+can detect the rewind. Even an explicit `0` enables this behavior.
+If the new values would exceed 32 bits, reset returns HTTP 409 and
 leaves the running state intact.
-
-## CONDSTORE enablement
-
-RFC 7162 3.1: the connection latches CONDSTORE-enabled on any of
-`ENABLE CONDSTORE`, `ENABLE QRESYNC`, `SELECT` / `EXAMINE` with
-`(CONDSTORE)` or `(QRESYNC ...)`, a `UID FETCH` naming `MODSEQ` or
-carrying `CHANGEDSINCE`, a `UID STORE` carrying `UNCHANGEDSINCE`, or a
-`STATUS` asking for `HIGHESTMODSEQ`. Once enabled, every untagged
-FETCH a `UID STORE` causes carries `MODSEQ (<n>)` after `FLAGS`, and a
-`.SILENT` store still emits `* <seq> FETCH (UID <uid> MODSEQ (<n>))`.
-A connection that never enables CONDSTORE gets no per-message MODSEQ
-it did not ask for.
-Solicited `UID FETCH` responses are unaffected: they carry MODSEQ when
-it is requested or `CHANGEDSINCE` is present, as before. `UID SEARCH`
-has no `MODSEQ` criterion in the mock, so it is not an enabler here.
-
-## Wire format strictness
-
-- Keywords (commands, capabilities, flags) are case-insensitive.
-- Untagged responses can arrive in any order between command tag and
-  tagged OK.
-- The client parser accepts both quoted-string and literal-string
-  forms in server responses. The mock writes an astring as a quoted
-  string unless it is non-ASCII or holds CR / LF, which go out as
-  literals (`imap_astring`); message bodies go out as literals.
-- Mailbox operands (including LIST reference and pattern) are decoded
-  from canonical modified UTF-7 after string framing and before path
-  lookup or matching. Invalid encodings receive tagged `BAD`.
-  LIST, STATUS, MYRIGHTS and ACL emit the projected mailbox path in
-  modified UTF-7 as a quoted string. LOGIN credentials and ACL
-  identifiers use ordinary astring framing.
-- Client-sent literals (RFC 3501 4.3) are read by octet count wherever
-  the grammar takes a string: every astring argument (LOGIN, SELECT,
-  LIST, CREATE, RENAME, DELETE, STATUS, MYRIGHTS, GETACL, the COPY /
-  MOVE target and the APPEND mailbox), SEARCH string operands and
-  FETCH header field names. The mock answers a synchronizing `{n}`
-  with `+ Ready for literal data` before reading its octets.
-  Command lines and text literals share a 1 MiB budget and must be
-  UTF-8. Invalid UTF-8 gets a tagged `BAD` after framing so the next
-  command stays in step. A `{n}` beyond the budget gets a tagged
-  `BAD` instead of `+`. A line past the limit closes the connection
-  with `* BYE`. The final APPEND message literal has a separate 25 MiB
-  budget and can contain non-UTF-8 bytes (see "Mutation surface").
-- With `LITERAL+` or `LITERAL-` enabled for the current authentication
-  phase, `{n+}` sends a literal without waiting for a continuation.
-  `LITERAL-` limits each such literal to 4096 octets (RFC 7888).
-  If neither extension is enabled (the default) or the literal exceeds
-  the `LITERAL-` limit, the mock consumes the octets within its framing
-  budget and replies with a tagged `BAD`. An APPEND exceeding the
-  `LITERAL-` limit also gets the `[TOOBIG]` response code. A `{n+}`
-  beyond the framing budget closes the connection with `* BYE [TOOBIG]`.
-- All lines end `\r\n`.
-
-## Mutation surface
-
-`UID STORE`, `UID COPY`, `UID MOVE` and `UID EXPUNGE` are persistent:
-each records a transition, so the change shows up in every other
-protocol's change feed on the same fixture.
-
-- `UID STORE <set> <flag-op> <flags>` mutates `Email::keywords`
-  for every matched message. IMAP wire flags map to fixture
-  keywords (`\Seen` -> `$seen`, `\Flagged` -> `$flagged`,
-  `\Draft` -> `$draft`, `\Answered` -> `$answered`, `\Deleted`
-  -> `$deleted`; custom tokens pass through). `+FLAGS` /
-  `-FLAGS` / `FLAGS` (replace) all supported, plus `.SILENT`.
-  Each touched email is recorded as `email_updated` in the
-  resulting transition. The set is resolved through the mailbox's
-  UID history (like `UID FETCH`), and each untagged response is
-  `* <seq> FETCH (UID <uid> ...)` with the real sequence number.
-- `UID STORE <set> (UNCHANGEDSINCE <modseq>) <flag-op> <flags>`
-  (RFC 7162 3.1.3) sets a guard for the command.   A message whose `email_modseq` exceeds the value is left untouched
-  and named in a tagged `OK [MODIFIED <uids>]`. The modifier enables
-  CONDSTORE, and with CONDSTORE enabled (see "CONDSTORE enablement")
-  every applied message reports its new `MODSEQ`, even under `.SILENT`
-  (which then suppresses only `FLAGS`). Any other
-  store modifier replies `BAD`.
-- A live UID-history slot must hold an email in the selection owner's
-  account that still lists this mailbox. The server numbers these
-  slots in UID order and reports changes to the numbering as described
-  in [Selected mailbox updates](#selected-mailbox-updates).
-- `UID COPY <set> <mailbox>` into a mailbox of the selection's own
-  owner adds the target mailbox id to each matched email's
-  `mailbox_ids[]`; a target of another owner gets a new message
-  instead (next bullet). The source mailbox keeps the
-  email and its UID; the copy appears in the target with that
-  mailbox's local sequence numbering. Unknown target -> `NO
-  [TRYCREATE]`; shared (`#user/...`) targets and the rights checks
-  are under "Shared folders". The tagged OK carries
-  `[COPYUID <target uidvalidity> <src uids> <dst uids>]` (RFC 4315)
-  pairing, in ascending source-UID order, each message that gained a
-  slot in the target. For a same-owner copy, a message already in the
-  target - a re-copy, or
-  a copy into the selected mailbox itself - is a no-op: the model
-  cannot make the distinct second message real IMAP would, so no UID
-  was assigned and it is left out of the pairs (never reported at the
-  UID it already had). A COPY that assigned nothing is a bare
-  `OK UID COPY completed`.
-- Within one owner a copy is that membership add on the same `Email`,
-  so its flags stay shared by every mailbox holding it: the
-  Gmail-shaped model JMAP keywords and Gmail labels project, and a
-  deliberate departure from IMAP COPY, which makes an independent
-  message whose flags RFC 4314 filters by the target's rights. A
-  target owned by ANOTHER account (see "Shared folders") is the one
-  place a membership add cannot represent the copy, so there COPY and
-  MOVE mint a new message: a fresh never-reissued id in the target's
-  account, the source's content and INTERNALDATE, only the flags the
-  caller could STORE on the target, threading within the target
-  account, and attachment blob ids prefixed with the new id. Multipart
-  boundaries derive from content alone (see "Message bodies"), so the
-  copy's `BODY[]` is byte-equal to the source's.
-- `APPEND <mailbox> [(<flags>)] ["<date-time>"] <literal>` files one
-  message (the client files a draft as `(\Draft)` into Drafts, a sent message
-  as `(\Seen)` into Sent). The target resolves for the authenticated
-  account, personal or `#user/`, in Authenticated or Selected state
-  (an `EXAMINE` selection included); unknown -> `NO [TRYCREATE]`, a
-  revoked shared path -> `NO [NOPERM] APPEND target ... access
-  revoked`, no `i` -> `NO [NOPERM]`. The message is projected by
-  `Email::from_raw_rfc822` into the target's owning account (fresh id,
-  flags filtered as for a cross-owner copy, INTERNALDATE from the
-  argument or else the fixture's delivery anchor, server threading),
-  one `email_created` transition, and the tagged OK carries
-  `[APPENDUID <uidvalidity> <uid>]` (RFC 4315) unless the caller lacks
-  `r` on the target. A flag no client may set (`\Recent`, an unknown
-  `\` token), a keyword that is not an atom, or an invalid date-time is
-  `BAD` (STORE applies the same flag rule). The request log entry's
-  `detail.args` is `"<mailbox>" <n> octets`, never the message (empty
-  when the command does not parse). `APPENDLIMIT=26214400` advertises
-  a global 25 MiB message limit. A larger synchronizing message literal
-  receives a tagged `NO [TOOBIG]` in place of the continuation. For an
-  accepted message literal, all non-NUL octets are preserved in storage
-  and in `BODY[]` and section reads. Command syntax and text literals
-  such as a literal mailbox name retain their UTF-8 validation and
-  separate command-size budget.
-- `UID MOVE` into a mailbox the message already belongs to keeps the
-  UID it holds there (and `COPYUID` names it) rather than minting a
-  second slot, so an email is never two messages of one mailbox.
-- `UID MOVE` answers in this order: an untagged
-  `* OK [COPYUID <target uidvalidity> <src uids> <dst uids>] Moved`,
-  then the expunge report (`* VANISHED <uids>` once QRESYNC is
-  enabled, else `* N EXPUNGE` highest-sequence-first), then a tagged
-  `OK [HIGHESTMODSEQ <n>] UID MOVE completed` naming the source
-  account's updated mod-sequence. RFC 9051 section 6.4.8 requires
-  COPYUID untagged and before the expunges (RFC 6851 section 4.3
-  advises it), so a client learns the destination UIDs before hearing
-  the sources are gone; RFC 6851 section 4.4 requires the
-  HIGHESTMODSEQ. A MOVE that moved nothing
-  sends neither code, only `OK UID MOVE completed`. COPY keeps COPYUID
-  on its tagged OK.
-- Neither COPY nor MOVE sends `COPYUID` when the viewer lacks `r` on
-  the target (RFC 4315 section 3; RFC 9051 section 6.4.7 makes it a
-  MUST NOT): a client that could not SELECT the target is not told
-  its UIDs.
-- In a UID command's sequence set, `*` is the UID of the selected
-  mailbox's last message (UIDNEXT when it is empty), RFC 3501
-  section 9. It may stand alone (`UID FETCH *`), on either side of a
-  range, or on both (`*:*`), and a range's ends may be written either
-  way round (`4:2` is `2:4`). `*` is substituted before the range is
-  ordered, so `99:*` against a last UID of 3 is `3:99` and names
-  message 3, not nothing. The command resolves `*` once, so `UID FETCH
-  ... (VANISHED)` filters retired UIDs and live messages with the same
-  set. The QRESYNC `known-uids` SELECT parameter refuses `*` (`BAD`),
-  as RFC 7162 section 7 forbids it there.
-- `UID EXPUNGE <set>` removes every matched email that carries
-  `\Deleted` *from the current mailbox*. If the email no longer
-  belongs to any mailbox after the operation, the email is
-  destroyed entirely (`email_destroyed`); otherwise it survives
-  and contributes `email_updated`. EXPUNGE responses fire in
-  descending sequence-number order so no per-line renumbering is
-  required.
-- `DELETE <mailbox>` removes the mailbox WITH its messages, the way a
-  real server does, without relying on the client to empty it first:
-  each member loses the membership, and one left in no mailbox is
-  destroyed (the `UID EXPUNGE` rule). Any `[[acl]]` grant on it is
-  revoked (`acl_revoked`). `DELETE INBOX` is refused, and so is a
-  mailbox with inferiors (RFC 3501 would let a selectable parent turn
-  `\Noselect`; the fixture has no `\Noselect` mailbox to model that).
-  Shared with the Graph and Gmail deletes through
-  `Fixture::destroy_mailbox_cascade`.
-
-## Out of scope
-
-- Plain (non-`UID`) `MOVE`. Use `UID MOVE`.
-- NOTIFY, COMPRESS.
-- SETACL / DELETEACL / LISTRIGHTS - the ACL surface is read-only
-  (`GETACL` / `MYRIGHTS` only; grants are fixture-authored or
-  change-script-driven and cannot be changed over the wire). Whether a
-  shared folder accepts writes is a different question, and is driven
-  by the granted rights - see "Shared folders" below.
-- XLIST.
-
-## Shared folders (NAMESPACE / ACL, RFC 2342 + 4314)
-
-A fixture `[[acl]]`
-grant shares an owned mailbox with another declared account:
-
-```toml
-[[acl]]
-mailbox_id = "mbx-bob-inbox"   # owned by some account
-identifier = "account-alice"   # the account it is shared with
-rights = "lr"                  # RFC 4314 rights; default "lr"
-```
-
-- `NAMESPACE` -> `* NAMESPACE (("" "/")) (("#user/" "/")) NIL` on a
-  fixture with any shared surface (static `[[acl]]`, scripted
-  `acl_grant`, or a non-personal account);
-  `* NAMESPACE (("" "/")) NIL NIL` otherwise.
-- `LIST "" "#user/*"` -> the grantee sees each shared mailbox as
-  `#user/<owner-name>/<owner-path>` (e.g. `#user/bob@example.com/
-  INBOX`) with the owner's role attributes. A bare `LIST "" "*"`
-  stays personal-only. Listing needs the lookup right `l`: a grant
-  without it is left out of the listing (not an error) but still
-  resolves by name for `SELECT` / `STATUS`, which need `r` instead.
-  The owner segment uses the same slash and tilde escapes as
-  mailbox components. The loader rejects two account names
-  differing only in ASCII case.
-- `MYRIGHTS <mailbox>` -> the authenticated account's rights: full
-  `lrswipkxtea` on a personal mailbox it owns, the granted rights on
-  a shared one. `NO` when the name doesn't resolve or the account
-  holds no grant.
-- `GETACL <mailbox>` -> `* ACL <mailbox> <owner> lrswipkxtea
-  <grantee> <rights> ...` (owner first, always full rights, then each
-  grant in declared order). Reading an ACL needs the administer right
-  `a` (RFC 4314 section 4): an owner always holds it, a grantee only
-  when its grant carries it. A grantee with `l` but not `a` gets
-  `NO [NOPERM] GETACL requires the administer right ...`; one without
-  `l` gets the same bare `NO GETACL unknown or inaccessible mailbox`
-  as an unknown name, since RFC 4314 section 6 forbids GETACL
-  revealing a mailbox LIST would not. Rights are read live.
-- `SELECT #user/<owner>/<path>` + `UID FETCH` / `UID SEARCH` /
-  `IDLE` read the owner's messages while the connection stays
-  authenticated as the borrowing account (per-selection account
-  override). A `#user/` path naming a real mailbox the account holds
-  no grant on (typically one whose grant was revoked after discovery)
-  returns `NO [NOPERM] SELECT access revoked`.
-  A path naming no mailbox at all is `NO SELECT unknown
-  mailbox`. `STATUS` and `EXAMINE` answer the same way.
-- Writes are gated on the granted rights, not blanket-refused
-  (personal selections hold `lrswipkxtea` and so pass). Rights are read
-  live (the view `MYRIGHTS` reports), so a mid-session `acl_revoke` or
-  `acl_grant` moves the gate without a reselect. `UID EXPUNGE` needs `e`; a selection
-  lacking it gets `NO [NOPERM] UID EXPUNGE not permitted on the
-  selected folder (requires "e", holds "lr")`. `UID STORE` is judged
-  per flag (RFC 4314 section 4): changing `\Seen` needs `s`,
-  `\Deleted` needs `t`, any other flag or keyword needs `w`. A STORE
-  applies the changes the rights cover and silently leaves the rest
-  (a `FLAGS` replace keeps flags it may not remove), and is refused
-  whole - `NO [NOPERM] UID STORE ... (requires one of "w", holds
-  "lrs")` - only when it could change nothing: `+FLAGS` / `-FLAGS`
-  naming no flag whose right is held, or `FLAGS` with none of `s` /
-  `t` / `w`. A grant of `lrswipkxte` therefore accepts the same
-  writes a personal mailbox does. System flag names are matched
-  case-insensitively; any other backslash token (`\Recent`, an
-  unknown extension) is `BAD`, never stored as a keyword.
-  `fixtures/imap-rights.toml` stages a `lrs` (seen-only), an `lte`
-  (no read) and an `r` (no lookup) grant.
-- `UID COPY` / `UID MOVE` resolve the target in both namespaces, so
-  `#user/<owner>/<path>` names a target as well as a personal path
-  does, and check rights on BOTH sides, in this order:
-  1. Unknown target -> `NO [TRYCREATE]`; a `#user/...` path naming a
-     real mailbox the account holds no grant on -> `NO [NOPERM] <cmd>
-     target ... access revoked` (the SELECT distinction).
-  2. Source: `UID MOVE` goes through the selection write gate above:
-     refused `READ-ONLY` on an `EXAMINE` selection, and needing `t` +
-     `e` (RFC 6851 4.2, the union of the STORE `\Deleted`, COPY and
-     EXPUNGE rights) -> else `NO [NOPERM] UID MOVE not permitted on
-     the selected folder ...`. `UID COPY` needs nothing beyond the
-     selection, so a read-only (`lr` or `EXAMINE`) source copies.
-  3. Target: `i` (RFC 4314 4 puts COPY's insert right on the
-     destination) -> else `NO [NOPERM] <cmd> not permitted on the
-     target folder ...`.
-  Then the owner decides the shape. Same owner (`#user/bob/INBOX` ->
-  `#user/bob/Archive`) is a plain in-account membership add. A target
-  owned by a different account than the selection's owner (a shared
-  selection into the borrower's own mailbox - the client's bulk move out
-  of a shared folder - or a personal selection into someone's shared
-  folder) gets a NEW message minted in the target's account (see
-  "Mutation surface"), since a fixture `Email` belongs to exactly one
-  account; it carries only the flags the caller may set there. A
-  cross-owner MOVE then removes the source from the selected mailbox
-  as an expunge would, destroying it when that was its last
-  membership.
-  `UID MOVE` into the selected mailbox itself is an accepted no-op
-  that needs only `i` on it (RFC 6851 3.3: allowed whenever COPY there
-  is), except on an `EXAMINE` selection.
-  `fixtures/imap-shared-copy.toml` stages each rights split.
-- `SELECT` on a shared folder with no write-shaped right (none of
-  `i` / `w` / `s` / `e` / `t`) completes `OK [READ-ONLY]`, so a client
-  learns the folder is read-only without a separate `MYRIGHTS` round
-  trip. The tagged verb still names the command that was issued
-  (`SELECT`, not `EXAMINE`). An insert-only (`lri`) grant is
-  `READ-WRITE` with `PERMANENTFLAGS ()`.
-- `fixtures/shared-rights.toml` stages a read-only (`lr`) and a
-  writable (`lrswipkxte`) shared folder in the same fixture, which is
-  what a consumer needs in order to prove it distinguishes them
-  rather than assuming one.
-
-### Mid-session grant / revoke
-
-Grants are not load-time-only. The change script's `acl_grant` /
-`acl_revoke` ops (see `docs/fixture-format.md` "Incremental change
-scripts") mutate the grant set through the same
-`POST /test/fixture/step` path every other op uses, and every
-shared-folder read path re-resolves grants from the live fixture on
-each command. So on one connection, with no reconnect:
-
-- an `acl_grant` makes a previously invisible mailbox appear in
-  `LIST "" "#user/*"`, become selectable, and start reporting rights
-  through `MYRIGHTS` / `GETACL`;
-- an `acl_revoke` makes a previously visible one disappear from the
-  listing and answer `NO [NOPERM] SELECT access revoked`.
-
-A change to the rights on the CURRENTLY selected mailbox is announced
-to that session before its next command (and on IDLE entry and each
-IDLE wake), untagged and only when something moved:
-`* OK [PERMANENTFLAGS (...)] permanent flags changed`, then
-`* OK [READ-WRITE]` / `* OK [READ-ONLY] access changed` (RFC 4314
-section 4). The write gate is the authority; the announcement is what
-lets the client stop offering what it would refuse. Read access is
-latched for the open selection (RFC 4314 does not require `r` to be
-rechecked after SELECT): after a full revoke the session is told
-`PERMANENTFLAGS ()` + `READ-ONLY`, every write refuses, and `UID
-FETCH` / `UID SEARCH` / `IDLE` keep serving until it reselects.
-
-Both advance the grantee's state token as well as the owner's, so a
-consumer polling as the grantee sees the change on its next sync the
-same way an email or mailbox change would surface.
-`fixtures/imap-acl-lifecycle.toml` stages both cases (grant first,
-then revoke) against a live connection; `tests/acl_lifecycle.rs`
-drives it.
-
-## Wire guarantees
-
-- The greeting is sent on connect.
-- Every FETCH response carries `UID`, listed or not.
-- Every SELECT / EXAMINE reports `UIDVALIDITY`.
-- `CHANGEDSINCE` is accepted because CONDSTORE is advertised.
-- `ENABLE QRESYNC` is answered with `* ENABLED QRESYNC`.
 
 ## Fixture controls
 
-In `[imap]`, `capabilities` and `authenticated_capabilities` can
-independently replace the ordered CAPABILITY tokens before and after
-authentication. The authenticated list also appears in the tagged
-LOGIN and AUTHENTICATE completion. A configured advertisement is
-literal, including STARTTLS if present. Command support still follows
-the mock implementation. Each list can enable either `LITERAL+` or
-`LITERAL-`; the loader rejects a list containing both. The default
-capability list enables neither extension.
+Use `[imap]` in TOML or `imap({...})` in Lua. For example, to test
+clients that switch literal handling after login and inspect child
+attributes, add this table to a fixture.
 
-For LIST, `list_children = true` adds `\HasChildren` or
-`\HasNoChildren` based on visible mailbox paths.
-`list_special_use = true` accepts `RETURN (SPECIAL-USE)`, which
-returns the same matching mailboxes and omits the child flags.
-`list_suppress_flags` removes the specified role flags
-case-insensitively. `list_unmarked_subtrees` adds `\UnMarked` to
-each listed mailbox path and its descendants, with case-sensitive
-path matching. These settings apply to real mailbox entries.
-Synthesized hierarchy parents keep their normal `\Noselect` reply.
+```toml
+[imap]
+capabilities = ["IMAP4REV1", "STARTTLS", "AUTH=PLAIN"]
+authenticated_capabilities = ["IMAP4REV1", "LITERAL-", "CHILDREN"]
+list_children = true
+list_suppress_flags = ['\Archive']
+list_unmarked_subtrees = ["Archive"]
+```
 
-`fixtures/altibox.toml` supplies both observed capability lists and
-configures LIST to suppress the Inbox and Archive flags and mark the
-Archives subtree as `\UnMarked`. For implicit TLS use
-`--imaps-port 993` or `--imaps-port 0` for an ephemeral port, with
-`--tls-san imap.altibox.no` if the client verifies that hostname.
+The two capability lists independently replace the ordered defaults.
+The pre-auth list applies even after STARTTLS and on implicit TLS.
+The authenticated list also appears in the LOGIN or AUTHENTICATE
+completion. Tokens and suppressed flags must be nonempty printable
+ASCII without spaces. The server advertises the tokens literally,
+including STARTTLS if specified. The `LITERAL+` and `LITERAL-` tokens
+also control framing. A list cannot contain both.
+
+- `list_children = true` adds `\HasChildren` or `\HasNoChildren` based
+  on visible paths.
+- `list_special_use = true` accepts `LIST "" "*" RETURN (SPECIAL-USE)`.
+  The results include the same matches but omit the child flags.
+- `list_suppress_flags` removes named role flags ignoring ASCII case.
+- `list_unmarked_subtrees` adds `\UnMarked` at the named paths and
+  below them. Match the decoded path's case exactly.
+
+These options leave inferred `\Noselect` parents unchanged.
+`fixtures/altibox.toml` combines all four with captured capability
+lists. Use `--imaps-port 0 --tls-san imap.altibox.no` for an implicit
+TLS client verifying that hostname.
+
+### Literals
+
+Send `{n}` followed by CRLF, wait for `+ Ready for literal data`, then
+send exactly `n` octets and continue the command. End the command
+itself with CRLF. This works for mailbox names, LOGIN arguments,
+SEARCH strings, FETCH header names and the final APPEND message.
+
+- Command lines and text literals share a 1 MiB budget and require
+  UTF-8. Invalid UTF-8 gets tagged `BAD`. A synchronizing text literal
+  over budget gets `BAD` before the continuation. A line too long to
+  frame gets `* BYE`. The APPEND message has its own 25 MiB budget.
+- With `LITERAL+`, send `{n+}` without waiting. `LITERAL-` permits the
+  same form up to 4096 octets per literal. Both are off by default.
+- If `{n+}` is disabled or exceeds the `LITERAL-` limit, the server
+  consumes the data within its framing budget and replies `BAD`.
+  Exceeding the `LITERAL-` limit on APPEND adds `[TOOBIG]`. Exceeding
+  the framing budget with `{n+}` closes the connection with
+  `* BYE [TOOBIG]`.
+
+### Testing retries and downloads
+
+Use the [Lua UID FETCH callback](../lua.md#intercept-an-operation) to
+return a tagged failure instead of message data. For example, this
+fails the third valid UID FETCH across connections. Pending mailbox
+updates wait for the next check.
+
+```lua
+on("imap", "UID FETCH", function(req)
+    if req.call_index == 3 then
+        return { status = "NO", message = "transient failure" }
+    end
+end)
+```
+
+Use [latency settings](../orchestration.md#inject-delays-and-failures)
+to delay IMAP commands with `imap`. Fetching an attachment by numbered
+part adds the attachment delay, including `attachment:<blob_id>`.
+Fetching `BODY[]` or just the part's MIME headers skips that extra delay.
+
+Inspect [IMAP request log entries](../request-log.md#imap) to distinguish
+a metadata refresh from downloading bytes. Filter on `command` equal
+to `UID FETCH` and check `detail.attrs` and `detail.body`. Header reads
+count as bytes. BODYSTRUCTURE and RFC822.SIZE alone count as metadata.
+One command produces one row regardless of the number of matching UIDs.

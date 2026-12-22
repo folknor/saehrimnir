@@ -1227,6 +1227,28 @@ async fn imap_store_reports_external_flags_before_writing_and_never_echoes_silen
 }
 
 #[tokio::test]
+async fn imap_close_expunge_is_silent_only_for_the_closing_session() {
+    let (_, _, _, shared) = routers();
+    let mut client = imap_selected(&shared, SELECT_INBOX).await;
+    let mut writer = imap_selected(&shared, SELECT_INBOX).await;
+    // The closing session never saw the arrival or the flag change.
+    let out = imap_exchange(
+        &mut writer,
+        "c APPEND INBOX (\\Deleted) {3}\r\nabc\r\nd UID STORE 1 +FLAGS (\\Deleted)\r\n",
+    )
+    .await;
+    assert!(out.contains("* 3 EXISTS\r\n"), "{out}");
+    assert_eq!(
+        imap_exchange(&mut client, "c CLOSE\r\n").await,
+        "c OK CLOSE completed\r\n"
+    );
+    assert_eq!(
+        imap_exchange(&mut writer, "e NOOP\r\n").await,
+        "* 3 EXPUNGE\r\n* 1 EXPUNGE\r\n* 0 RECENT\r\ne OK NOOP completed\r\n"
+    );
+}
+
+#[tokio::test]
 async fn imap_move_and_expunge_number_after_external_removals() {
     for command in ["UID MOVE 3 Archive", "UID EXPUNGE 3"] {
         let (_, _, _, shared) = routers_toml("fixtures/imap-uid-reset.toml");

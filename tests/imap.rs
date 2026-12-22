@@ -811,6 +811,128 @@ async fn uid_copy_unknown_mailbox_returns_no_trycreate() {
     assert!(out.contains("c NO [TRYCREATE]"), "got: {out:?}");
 }
 
+#[tokio::test]
+async fn close_silently_expunges_and_retires_uids_for_resync() {
+    let out = run_with_imap_small(
+        b"a LOGIN u p\r\n\
+          b ENABLE QRESYNC\r\n\
+          c SELECT INBOX\r\n\
+          d UID COPY 1 Archive\r\n\
+          e UID STORE 1:* +FLAGS (\\Deleted)\r\n\
+          f CLOSE\r\n\
+          g SELECT INBOX (QRESYNC (1 3 1:2))\r\n\
+          h SELECT Archive\r\n\
+          i UID SEARCH DELETED\r\n",
+    )
+    .await;
+    assert!(
+        out.contains("e OK UID STORE completed\r\nf OK CLOSE completed\r\n"),
+        "{out}"
+    );
+    let reopen = window(&out, "f", "g");
+    assert!(reopen.contains("* 0 EXISTS\r\n"), "{out}");
+    assert!(reopen.contains("[UIDNEXT 3]"), "{out}");
+    assert!(reopen.contains("[HIGHESTMODSEQ 4]"), "{out}");
+    assert!(reopen.contains("* VANISHED (EARLIER) 1:2\r\n"), "{out}");
+    // The other membership survives, including the shared flag.
+    assert!(out.contains("* SEARCH 1\r\ni OK"), "{out}");
+}
+
+#[tokio::test]
+async fn close_expunges_only_marked_mail_after_select() {
+    let out = run_with_imap_small(
+        b"a LOGIN u p\r\n\
+          b SELECT INBOX\r\n\
+          c UID STORE 1 +FLAGS (\\Deleted)\r\n\
+          d EXAMINE INBOX\r\n\
+          e CLOSE\r\n\
+          f SELECT INBOX\r\n\
+          g CLOSE extra\r\n\
+          h UID SEARCH DELETED\r\n\
+          i CLOSE\r\n\
+          j SELECT INBOX\r\n\
+          k UID SEARCH ALL\r\n",
+    )
+    .await;
+    assert!(out.contains("e OK CLOSE completed\r\n"), "{out}");
+    assert!(out.contains("g BAD "), "{out}");
+    assert!(
+        out.contains("* SEARCH 1\r\nh OK UID SEARCH completed\r\ni OK CLOSE completed\r\n"),
+        "{out}"
+    );
+    assert!(out.contains("* SEARCH 2\r\nk OK"), "{out}");
+}
+
+#[tokio::test]
+async fn close_and_store_recognize_mixed_case_fixture_flags() {
+    let fixture = lua::load_source(
+        r#"
+        fixture({ name = "flags" })
+        account({ id = "a", name = "a@example.com" })
+        mailbox({ id = "m", name = "Inbox", role = "inbox" })
+        for i = 1, 2 do
+            email({ id = "e" .. i, mailbox_ids = {"m"},
+                    received_at = "2026-01-15T10:00:00Z", body_text = "message",
+                    keywords = {"$Deleted", "$Seen"} })
+        end
+        "#,
+        "@flags",
+    )
+    .unwrap();
+    let out = run_with_loaded_fixture(
+        fixture,
+        b"a LOGIN u p\r\n\
+          b SELECT INBOX\r\n\
+          c UID FETCH 1 FLAGS\r\n\
+          d UID STORE 1 -FLAGS (\\Deleted)\r\n\
+          e UID SEARCH DELETED\r\n\
+          f CLOSE\r\n\
+          g STATUS INBOX (MESSAGES UNSEEN)\r\n\
+          h EXAMINE INBOX\r\n\
+          i UID SEARCH ALL\r\n",
+    )
+    .await;
+    assert!(out.contains("UID 1 FLAGS (\\Deleted \\Seen)"), "{out}");
+    assert!(out.contains("* SEARCH 2\r\ne OK"), "{out}");
+    assert!(out.contains("(MESSAGES 1 UNSEEN 0)"), "{out}");
+    assert!(out.contains("* SEARCH 1\r\ni OK"), "{out}");
+}
+
+#[tokio::test]
+async fn close_respects_shared_expunge_right_and_owner() {
+    let fix = shared_copy_fixture();
+    let bob = run_session(
+        Arc::clone(&fix),
+        b"a LOGIN bob@example.com p\r\n\
+          b SELECT INBOX\r\n\
+          c UID STORE 1 +FLAGS (\\Deleted)\r\n\
+          d UID COPY 1 Archive\r\n\
+          e SELECT Projects\r\n\
+          f UID STORE 1 +FLAGS (\\Deleted)\r\n\
+          g LOGOUT\r\n",
+    )
+    .await;
+    assert!(bob.contains("f OK UID STORE completed"), "{bob}");
+    // Archive allows inserts (READ-WRITE) but lacks e. Projects allows expunge.
+    let out = run_session(
+        fix,
+        b"a LOGIN alice@example.com p\r\n\
+          b SELECT #user/bob@example.com/INBOX\r\nc CLOSE\r\n\
+          d SELECT #user/bob@example.com/Archive\r\ne CLOSE\r\n\
+          f SELECT #user/bob@example.com/Projects\r\ng CLOSE\r\n\
+          h STATUS #user/bob@example.com/INBOX (MESSAGES)\r\n\
+          i STATUS #user/bob@example.com/Archive (MESSAGES)\r\n\
+          j STATUS #user/bob@example.com/Projects (MESSAGES)\r\n\
+          k STATUS INBOX (HIGHESTMODSEQ)\r\n",
+    )
+    .await;
+    assert_eq!(out.matches("OK CLOSE completed").count(), 3, "{out}");
+    assert!(out.contains("/INBOX\" (MESSAGES 1)"), "{out}");
+    assert!(out.contains("/Archive\" (MESSAGES 1)"), "{out}");
+    assert!(out.contains("/Projects\" (MESSAGES 0)"), "{out}");
+    assert!(out.contains("\"INBOX\" (HIGHESTMODSEQ 1)"), "{out}");
+}
+
 /// `UID EXPUNGE` removes only `\Deleted`-flagged emails. The
 /// canonical writeback flow is `STORE +FLAGS (\Deleted)` then
 /// `UID EXPUNGE`. The expunged messages emit `* <seq> EXPUNGE` and

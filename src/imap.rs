@@ -6,12 +6,12 @@
 //! spawns one task per accepted socket and stops accepting when the
 //! shared shutdown future fires.
 //!
-//! Accepts any credential. Transport is plaintext with `STARTTLS` when
+//! Accepts credentials except for the reserved password (see
+//! [`REJECT_AUTH_PASSWORD`]). Transport is plaintext with `STARTTLS` when
 //! the process has a TLS acceptor, or TLS from the first byte on the
 //! opt-in implicit-TLS listener ([`Transport`]). The commands handled
 //! are the arms of `Conn::dispatch`; anything else returns tagged
-//! `BAD`. See `docs/protocols/imap.md` for what the client
-//! expects on the wire.
+//! `BAD`. See `docs/protocols/imap.md` for the wire contract.
 //!
 //! # Transport
 //!
@@ -33,9 +33,10 @@
 //! fixture per command (`Fixture::rights_for`), never snapshotted at
 //! SELECT, so a change-script `acl_grant` / `acl_revoke` is visible on an
 //! open connection. Every write to the selection (`UID STORE`,
-//! `UID EXPUNGE`, the source of `UID MOVE`) goes through the one gate
+//! `UID EXPUNGE`, `CLOSE`, the source of `UID MOVE`) goes through the one gate
 //! `Conn::selection_write_refusal` under the mutation's own write guard:
-//! an EXAMINE selection refuses `NO [READ-ONLY]`, then the live rights
+//! CLOSE silently skips a refused expunge. For other commands, an
+//! EXAMINE selection refuses `NO [READ-ONLY]`, then the live rights
 //! must hold `e` (EXPUNGE) or `te` (MOVE); STORE is judged per flag
 //! through `flag_right`, the same table PERMANENTFLAGS derives from.
 //! `UID COPY` / `UID MOVE` resolve personal and `#user/` targets alike
@@ -69,8 +70,8 @@
 //!
 //! # Mutations
 //!
-//! `UID STORE`, `UID COPY`, `UID MOVE`, `UID EXPUNGE` and the mailbox
-//! commands `CREATE` / `RENAME` / `DELETE` each take a brief write guard,
+//! `UID STORE`, `UID COPY`, `UID MOVE`, `UID EXPUNGE`, `CLOSE`, `APPEND` and
+//! `CREATE` / `RENAME` / `DELETE` each take a brief write guard,
 //! mutate the shared `Fixture` and record a transition, so the change
 //! surfaces on every other protocol's change feed. Mailbox ids mint
 //! through `Fixture::mint_mailbox_id` and `DELETE` through
@@ -88,7 +89,9 @@ use tokio::sync::watch;
 
 use jiff::{Timestamp, civil};
 
-use crate::fixture::{Address, Attachment, Email, Fixture, Mailbox, OWNER_RIGHTS, Role};
+use crate::fixture::{
+    Address, Attachment, Email, Fixture, IMAP_DELETED_KEYWORD, Mailbox, OWNER_RIGHTS, Role,
+};
 
 /// Greeting line emitted as soon as the connection is accepted, before
 /// the client says anything. Per RFC 3501 sec 7.1, an `* OK` greeting
@@ -111,12 +114,9 @@ pub const CAPABILITIES: &str = "IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUT
 /// `GETACL`.
 pub use crate::mailbox_tree::SHARED_NAMESPACE_PREFIX;
 
-/// Reserved sentinel password. v0 auth is opt-in accept-everything, so
-/// a harness script cannot otherwise provoke an authentication
-/// failure. When a `LOGIN` (or `AUTHENTICATE PLAIN`) presents THIS
-/// exact password, the server replies with a tagged `NO
-/// [AUTHENTICATIONFAILED]` completion before binding the account.
-/// The reserved password is matched exactly and case-sensitively.
+/// Reserved password for testing authentication failures. LOGIN and
+/// AUTHENTICATE PLAIN / LOGIN reject this exact, case-sensitive value
+/// with NO [AUTHENTICATIONFAILED] before binding the account.
 pub const REJECT_AUTH_PASSWORD: &str = "saehrimnir-reject-auth";
 
 /// True when a presented basic-auth password is the reserved
@@ -874,7 +874,7 @@ impl Conn {
             "EXAMINE" => self.cmd_select(parsed.tag, parsed.args, false).await,
             "UID" => self.cmd_uid(parsed.tag, parsed.args).await,
             "IDLE" => self.cmd_idle(parsed.tag, shutdown).await,
-            "CLOSE" => self.cmd_close(parsed.tag).await,
+            "CLOSE" => self.cmd_close(parsed.tag, parsed.args).await,
             "APPEND" => self.cmd_append(parsed.tag, parsed.args, message).await,
             other => {
                 self.write_line(&format!("{} BAD {other} not implemented in v0", parsed.tag))
@@ -1580,7 +1580,7 @@ impl Conn {
     }
 
     /// The one write gate on the selected mailbox, for every command
-    /// that mutates it (UID STORE, UID EXPUNGE, the source side of UID
+    /// that mutates it (UID STORE, UID EXPUNGE, CLOSE, the source side of UID
     /// MOVE; UID COPY writes only its target and never comes here).
     /// Takes the caller's WRITE guard, so the rights it checks are the
     /// rights the mutation then runs under - no revoke can land between
@@ -1821,7 +1821,7 @@ impl Conn {
                     let counts = mailbox_counts(&fix, &owner, &entry_id);
                     let first_unseen_idx = mailbox_messages(&fix, &owner, &entry_id)
                         .iter()
-                        .position(|(_, e)| !e.keywords.iter().any(|k| k == "$seen"));
+                        .position(|(_, e)| !has_keyword(e, "$seen"));
                     let uidvalidity = fix.imap_uidvalidity(&entry_id);
                     let highestmodseq = fix.imap_highestmodseq(&owner);
                     // RFC 7162 QRESYNC: when the client opened with a
@@ -1984,11 +1984,31 @@ impl Conn {
             .await
     }
 
-    async fn cmd_close(&mut self, tag: &str) -> std::io::Result<()> {
+    async fn cmd_close(&mut self, tag: &str, args: &str) -> std::io::Result<()> {
         if self.state != State::Selected {
             return self
                 .write_line(&format!("{tag} BAD CLOSE requires SELECT"))
                 .await;
+        }
+        if !args.trim().is_empty() {
+            return self
+                .write_line(&format!("{tag} BAD CLOSE takes no arguments"))
+                .await;
+        }
+        // RFC 3501 6.4.2 and RFC 4314 section 4: EXAMINE and missing
+        // expunge rights still close successfully. Skip uid_write's
+        // pending updates and never report removals or HIGHESTMODSEQ
+        // to the closing session (RFC 7162 3.2.8).
+        let stale = {
+            let mut fix = self.fixture.write().expect("fixture lock poisoned");
+            let stale = self.selection_is_stale(&fix);
+            if !stale && self.selection_write_refusal(&fix, "CLOSE", "e").is_none() {
+                self.expunge_deleted(&mut fix, None);
+            }
+            stale
+        };
+        if stale {
+            return self.bye_stale_selection().await;
         }
         self.selection = None;
         self.state = State::Authenticated;
@@ -2850,8 +2870,8 @@ impl Conn {
     /// (`Fixture::reply_thread`). One `email_created` transition.
     /// APPENDUID is withheld when the caller lacks `r` on the target, as
     /// COPYUID is. Valid in Authenticated and Selected state, an EXAMINE
-    /// selection included (APPEND writes only the target). Like every
-    /// command but IDLE it announces nothing about the selected mailbox.
+    /// selection included (APPEND writes only the target). An append to
+    /// the selected mailbox announces EXISTS before the tagged response.
     async fn cmd_append(
         &mut self,
         tag: &str,
@@ -3164,49 +3184,12 @@ impl Conn {
                     .await;
             }
         };
-        let selected_id = self.selected_id();
         let Some((expunged_seqs, hms)) = self
             .uid_write(tag, |conn, fix| {
                 if let Some(tail) = conn.selection_write_refusal(fix, "UID EXPUNGE", "e") {
                     return Err(tail);
                 }
-                let mut seqs: Vec<(u32, u32)> = Vec::new();
-                // The `* N EXPUNGE` sequence number is the message's position
-                // in the shared live view (highest first, so no renumbering
-                // arithmetic is needed while emitting).
-                let acct = conn.effective_account().to_string();
-                let mut victims: Vec<(u32, u32, String)> =
-                    matched_messages(fix, &acct, &selected_id, &set)
-                        .into_iter()
-                        .filter(|(_, _, id)| {
-                            fix.emails
-                                .iter()
-                                .find(|e| &e.id == id)
-                                .is_some_and(|e| e.keywords.iter().any(|k| k == "$deleted"))
-                        })
-                        .collect();
-                let _ = fix.mutate(|f| {
-                    let mut diff = crate::fixture::MutationDiff::default();
-                    victims.sort_by_key(|(seq, _, _)| std::cmp::Reverse(*seq));
-                    seqs = victims.iter().map(|(seq, uid, _)| (*seq, *uid)).collect();
-                    for (_seq, _uid, id) in &victims {
-                        let Some(idx) = f.emails.iter().position(|e| &e.id == id) else {
-                            continue;
-                        };
-                        f.emails[idx].mailbox_ids.retain(|m| m != &selected_id);
-                        f.retire_uid(&selected_id, id);
-                        if f.emails[idx].mailbox_ids.is_empty() {
-                            let account_id = f.emails[idx].account_id.clone();
-                            f.emails.remove(idx);
-                            diff.email_destroyed.push(id.clone());
-                            diff.email_destroyed_accounts.push(account_id);
-                        } else {
-                            diff.email_updated.push(id.clone());
-                        }
-                    }
-                    diff
-                });
-                Ok(seqs)
+                Ok(conn.expunge_deleted(fix, Some(&set)))
             })
             .await?
         else {
@@ -3241,6 +3224,60 @@ impl Conn {
         }
         self.write_line(&format!("{tag} OK UID EXPUNGE completed"))
             .await
+    }
+
+    /// Remove marked messages in one transition. CLOSE covers the whole
+    /// live mailbox. UID EXPUNGE restricts it and reports (seq, uid) in
+    /// descending sequence order so earlier positions stay valid.
+    fn expunge_deleted(&self, fix: &mut Fixture, set: Option<&UidSet>) -> Vec<(u32, u32)> {
+        let sel = self.selection.as_ref().expect("expunge requires SELECT");
+        let mailbox = &sel.mailbox_id;
+        let live = mailbox_messages(fix, &sel.owner, mailbox);
+        let set = set.map(|set| {
+            let last = live
+                .last()
+                .map_or_else(|| fix.uidnext(mailbox), |(uid, _)| *uid);
+            set.resolve(last)
+        });
+        let victims: Vec<_> = live
+            .into_iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, (uid, email))| {
+                set.as_ref().is_none_or(|set| set.matches(*uid))
+                    && has_keyword(email, IMAP_DELETED_KEYWORD)
+            })
+            .map(|(i, (uid, email))| {
+                let seq = u32::try_from(i + 1).expect("seq fits in u32");
+                (seq, uid, email.id.clone())
+            })
+            .collect();
+        if victims.is_empty() {
+            return Vec::new();
+        }
+        let mut removed = Vec::with_capacity(victims.len());
+        let _ = fix.mutate(|f| {
+            let mut diff = crate::fixture::MutationDiff::default();
+            for (seq, uid, id) in victims {
+                let idx = f
+                    .emails
+                    .iter()
+                    .position(|e| e.id == id)
+                    .expect("live message");
+                f.emails[idx].mailbox_ids.retain(|m| m != mailbox);
+                f.retire_uid(mailbox, &id);
+                if f.emails[idx].mailbox_ids.is_empty() {
+                    let email = f.emails.remove(idx);
+                    diff.email_destroyed.push(id);
+                    diff.email_destroyed_accounts.push(email.account_id);
+                } else {
+                    diff.email_updated.push(id);
+                }
+                removed.push((seq, uid));
+            }
+            diff
+        });
+        removed
     }
 
     async fn cmd_uid_search(&mut self, tag: &str, args: &str) -> std::io::Result<()> {
@@ -3807,9 +3844,8 @@ fn keywords_settable<S: AsRef<str>>(keywords: &[S], rights: &str) -> Vec<String>
 /// threaded within the target account ([`Fixture::reply_thread`], else
 /// its own thread), and attachment blob ids prefixed with the new id so
 /// an account-wide blob lookup in the target (JMAP download) cannot land
-/// on another message's bytes. The minted id also seeds the multipart
-/// boundary, so a structured-attachment copy is valid multipart whose
-/// wire bytes differ from the source's in the boundary token.
+/// on another message's bytes. Multipart boundaries derive from content,
+/// so the new ids do not change the message bytes.
 ///
 /// Within one owner a copy stays a membership add on the same `Email`,
 /// whose flags are therefore shared by every mailbox holding it - the
@@ -3971,7 +4007,7 @@ fn mailbox_counts(fixture: &Fixture, account_id: &str, mailbox_id: &str) -> Coun
     let mut unseen: u64 = 0;
     for (_, email) in mailbox_messages(fixture, account_id, mailbox_id) {
         exists += 1;
-        if !email.keywords.iter().any(|k| k == "$seen") {
+        if !has_keyword(email, "$seen") {
             unseen += 1;
         }
     }
@@ -4464,11 +4500,7 @@ impl ResolvedKey<'_> {
                 SearchKey::All => true,
                 SearchKey::Recent => false,
                 SearchKey::Keyword { keyword, present } => {
-                    m.email
-                        .keywords
-                        .iter()
-                        .any(|k| k.eq_ignore_ascii_case(keyword))
-                        == *present
+                    has_keyword(m.email, keyword) == *present
                 }
                 SearchKey::Header { field, needle } => {
                     let headers = String::from_utf8_lossy(&m.rendered().headers);
@@ -4689,8 +4721,8 @@ impl SearchParser {
             "NEW" | "RECENT" => SearchKey::Recent,
             "ANSWERED" => flag("$answered", true),
             "UNANSWERED" => flag("$answered", false),
-            "DELETED" => flag("$deleted", true),
-            "UNDELETED" => flag("$deleted", false),
+            "DELETED" => flag(IMAP_DELETED_KEYWORD, true),
+            "UNDELETED" => flag(IMAP_DELETED_KEYWORD, false),
             "DRAFT" => flag("$draft", true),
             "UNDRAFT" => flag("$draft", false),
             "FLAGGED" => flag("$flagged", true),
@@ -4917,30 +4949,28 @@ impl StoreOp {
         let mut before = email.keywords.clone();
         before.sort();
         before.dedup();
-        let mut wanted = before.clone();
-        match self.kind {
-            StoreKind::Add => wanted.extend(requested),
-            StoreKind::Remove => wanted.retain(|k| !requested.iter().any(|r| r == k)),
-            StoreKind::Replace => wanted = requested,
+        // Compare system keywords in canonical form even when a fixture
+        // supplied mixed case. Keep the original spelling of retained
+        // keywords, including flags outside the caller's rights.
+        let permitted = |k: &str| held.contains(flag_right(k));
+        let mut next = before.clone();
+        next.retain(|stored| {
+            let key = canonical_keyword(stored);
+            let named = requested.iter().any(|k| k == key);
+            !permitted(key)
+                || match self.kind {
+                    StoreKind::Add => true,
+                    StoreKind::Remove => !named,
+                    StoreKind::Replace => named,
+                }
+        });
+        if self.kind != StoreKind::Remove {
+            for key in requested {
+                if permitted(&key) && !before.iter().any(|k| canonical_keyword(k) == key) {
+                    next.push(key);
+                }
+            }
         }
-        wanted.sort();
-        wanted.dedup();
-        let permitted = |k: &String| held.contains(flag_right(k));
-        // Kept: already there and either still wanted or not ours to
-        // remove. Added: newly wanted and ours to set. Sorted and
-        // deduplicated so successive STOREs that converge on the same
-        // set produce a byte-identical projection downstream.
-        let mut next: Vec<String> = before
-            .iter()
-            .filter(|k| wanted.contains(k) || !permitted(k))
-            .cloned()
-            .chain(
-                wanted
-                    .iter()
-                    .filter(|k| !before.contains(k) && permitted(k))
-                    .cloned(),
-            )
-            .collect();
         next.sort();
         next.dedup();
         let changed = next != before;
@@ -4987,7 +5017,7 @@ impl StoreOp {
 fn flag_right(keyword: &str) -> char {
     match keyword {
         "$seen" => 's',
-        "$deleted" => 't',
+        IMAP_DELETED_KEYWORD => 't',
         _ => 'w',
     }
 }
@@ -5028,8 +5058,26 @@ const SYSTEM_FLAGS: [(&str, &str); 5] = [
     ("\\Flagged", "$flagged"),
     ("\\Draft", "$draft"),
     ("\\Answered", "$answered"),
-    ("\\Deleted", "$deleted"),
+    ("\\Deleted", IMAP_DELETED_KEYWORD),
 ];
+
+fn has_keyword(email: &Email, keyword: &str) -> bool {
+    email
+        .keywords
+        .iter()
+        .any(|k| k.eq_ignore_ascii_case(keyword))
+}
+
+fn system_flag_for_keyword(key: &str) -> Option<(&'static str, &'static str)> {
+    SYSTEM_FLAGS
+        .iter()
+        .copied()
+        .find(|(_, keyword)| keyword.eq_ignore_ascii_case(key))
+}
+
+fn canonical_keyword(key: &str) -> &str {
+    system_flag_for_keyword(key).map_or(key, |(_, keyword)| keyword)
+}
 
 /// Reverse of `flags_for`: translate an IMAP wire flag token into
 /// the fixture's canonical keyword. The standard system flags
@@ -5827,22 +5875,14 @@ fn push_fetch_literal(out: &mut Vec<u8>, item: &str, bytes: &[u8]) {
 /// `$flagged` -> `\Flagged`. Anything else is a custom keyword and
 /// passes through verbatim.
 fn flags_for(email: &Email) -> String {
-    let mut tokens: Vec<String> = email
+    let mut tokens: Vec<&str> = email
         .keywords
         .iter()
-        // The fixture can contain arbitrary keywords. \Recent is an
-        // IMAP session flag and cannot be supplied via a fixture keyword.
         .filter(|k| !k.eq_ignore_ascii_case("\\Recent"))
-        .map(|k| match k.as_str() {
-            "$seen" => "\\Seen".to_string(),
-            "$flagged" => "\\Flagged".to_string(),
-            "$draft" => "\\Draft".to_string(),
-            "$answered" => "\\Answered".to_string(),
-            "$deleted" => "\\Deleted".to_string(),
-            other => other.to_string(),
-        })
+        .map(|k| system_flag_for_keyword(k).map_or(k.as_str(), |(wire, _)| wire))
         .collect();
-    tokens.sort();
+    tokens.sort_unstable();
+    tokens.dedup();
     tokens.join(" ")
 }
 
