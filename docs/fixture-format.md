@@ -52,7 +52,7 @@ Many tables ignore unknown keys.
 | Mail and files | [Mailboxes](#mailboxes), [emails](#emails), [timestamps](#timestamps), [downloads](downloads.md) |
 | Calendars and people | [Calendars and events](#calendars-and-events-optional), [contacts](#contact-folders-and-contacts-optional), [categories](#master-categories-optional), [groups](#groups-optional) |
 | Sending and sharing | [Sending identities](#sending-identities-optional), [ACLs](#shared-folder-acls-optional), [public folders](#ews-public-folders-optional) |
-| Server behavior | [SMTP and IMAP](#smtp-and-imap-settings), [JMAP](#jmap-server-capabilities-optional), [CalDAV](#caldav-server-capabilities-optional), [SMTP filing](#smtp-provider-behaviour-optional) |
+| Server behavior | [Server quirks](#server-quirks), [SMTP and IMAP](#smtp-and-imap-settings), [JMAP](#jmap-server-capabilities-optional), [CalDAV](#caldav-server-capabilities-optional), [SMTP filing](#smtp-provider-behaviour-optional) |
 | Changes during sync | [Steps](#incremental-change-scripts), [request triggers](#request-ordered-change-triggers-optional), [Lua callbacks](lua.md#intercept-an-operation) |
 
 ## Top level
@@ -121,6 +121,59 @@ For example, see [multi-account-small.toml](../fixtures/multi-account-small.toml
 The fixture `name` identifies the run in admin responses. It can
 differ from the filename.
 
+## Server quirks
+
+Use a quirk to test how a client handles a specific server behaviour
+throughout a run. All switches default to `false`. They apply across
+the fixture's accounts and survive [reset](orchestration.md#reset-between-runs).
+They never change which account owns a resource. Each switch is
+independent. An unknown group or option inside `quirks`, or a value
+other than a boolean for a switch, fails loading.
+
+For example, to test an invalid mailbox order and an interrupted
+download, add these tables to a fixture.
+
+```toml
+[quirks.fixture]
+out_of_range_sort_order = true
+
+[quirks.downloads]
+truncate_at_zero = true
+```
+
+In Lua, put all groups in one call. The order relative to other
+builders does not matter.
+
+```lua
+quirks({
+    fixture = { out_of_range_sort_order = true },
+    downloads = { truncate_at_zero = true }
+})
+```
+
+These settings allow the values. Set `sort_order = -1` on a mailbox
+and `truncate_at = 0` on a nonempty download to trigger them.
+Try [quirks.toml](../fixtures/quirks.toml) or [quirks.lua](../fixtures/quirks.lua).
+Check `Mailbox/get` before and after stepping `change`, then fetch
+`/files/cut`. Expect the Inbox order to go from -1 to -2 and the
+download to announce 100 bytes but send none.
+
+| Group | Switch | Effect when true |
+|---|---|---|
+| `fixture` | `out_of_range_sort_order` | Allow signed 64-bit orders on initial mailboxes and scripted creates and updates. Client `Mailbox/set` still checks the JMAP range. |
+| `fixture` | `duplicate_attachment_ids` | Allow different emails in one account to reuse an authored attachment `blob_id` at load or during `email_create`. JMAP downloads return the first matching visible email's bytes in fixture order, even if the requested filename matches a later one. |
+| `downloads` | `truncate_at_zero` | Allow [downloads](downloads.md) to fail before the first byte. |
+| `downloads` | `empty_suffix_206` | Answer a positive suffix range on an empty file with a contradictory 206. |
+| `imap` | `conflicting_literals` | Accept both `LITERAL+` and `LITERAL-` in one [capability list](protocols/imap.md#fixture-controls). The first controls framing. |
+| `ews` | `stable_move_ids` | Keep the message handle on single-folder moves within an account, including in [streaming events](protocols/ews.md#streaming-notifications) and [Graph translation](protocols/graph.md#translateexchangeids). |
+| `gmail` | `silent_watch` | Skip the initial notification on [watch registration or renewal](protocols/gmail.md#push-notifications). |
+| `gmail` | `unfiltered_watch` | Publish every watched account's Gmail history changes regardless of its watch label filters. |
+
+For a failure on a particular request, use a [Lua callback](lua.md#intercept-an-operation).
+For a change between pages, use a [request trigger](#request-ordered-change-triggers-optional).
+For delays or temporary JMAP open failures, use the
+[admin controls](orchestration.md#inject-delays-and-failures).
+
 ## SMTP and IMAP settings
 
 Use optional `[smtp]` and `[imap]` tables in TOML or the corresponding
@@ -159,11 +212,11 @@ Validation at load time:
   `A/X` in Gmail. A standalone slash name is valid and is escaped in
   IMAP. The same validation applies to the final tree after writes.
 
-Use an integer from 0 through 9007199254740991 for `sort_order`.
-An out-of-range value on an initial mailbox or a scripted
-`mailbox_create` prevents the fixture from loading. A scripted
-`mailbox_update` checks the range when the step runs.
-[Mailbox/set](protocols/jmap.md#mailboxset) enforces the same range
+Unless [`out_of_range_sort_order`](#server-quirks) is enabled,
+use an integer from 0 through 9007199254740991 for `sort_order`.
+The default range check runs at load for an initial mailbox or a
+scripted `mailbox_create` and at step time for `mailbox_update`.
+[Mailbox/set](protocols/jmap.md#mailboxset) always enforces this range
 for `sortOrder`. JMAP reports 0 when you omit it.
 
 A mailbox has no rights of its own: its owner holds every right (JMAP
@@ -236,11 +289,14 @@ data_path = "blobs/sample.txt"  # required; resolved relative to the
 
 In Lua nest an `attachments` array on the email, as in
 [jmap-attach.lua](../fixtures/jmap-attach.lua).
-Give every attachment in the same account a distinct `blob_id`, even
+By default, give every attachment in the same account a distinct `blob_id`, even
 across different emails and mailboxes. A JMAP download URL identifies
 only the account and blob. A duplicate across emails prevents startup
 or fails a scripted `email_create` with `blobIdConflict` if the id is
-still in use when the step runs.
+still in use when the step runs. [`duplicate_attachment_ids`](#server-quirks)
+relaxes only this check between emails. Within a message the ids must
+still be unique. Generated blob ids, attachments held in public folders
+and the checks on public-folder restores remain protected.
 
 Omit attachment `size` to report the actual byte count. A supplied size
 does not change the file bytes. To test a link in the message instead,
@@ -1639,7 +1695,8 @@ change({
   and duplicate ids.
 - **`mailbox_update`**: array of `{ id, name?, parent_id?,
   sort_order?, role?, is_subscribed? }`. Use an integer from 0 through
-  9007199254740991 for `sort_order` or the step fails with `invalidPatch`.
+  9007199254740991 for `sort_order` or the step fails with `invalidPatch`
+  unless [`out_of_range_sort_order`](#server-quirks) is enabled.
 - **`mailbox_destroy`**: array of mailbox-id strings. Apply
   rejects destruction while the mailbox has children or contains mail.
 - **`mailbox_reset_uids`**: array of mailbox-id strings. Resets each

@@ -1474,3 +1474,72 @@ async fn duplicate_authored_attachment_ids_fail_load_or_roll_back_the_step() {
     assert_eq!(fix.emails.len(), 2);
     assert_eq!(fix.state_for("a"), fix.state_seed);
 }
+
+#[tokio::test]
+async fn fixture_quirks_match_across_loaders_steps_and_reset() {
+    let load = |path: &str| {
+        let mut fix = saehrimnir::fixture::load(std::path::Path::new(path)).unwrap();
+        fix.identity = Default::default();
+        fix
+    };
+    let fix = load("fixtures/quirks.toml");
+    assert_eq!(fix, load("fixtures/quirks.lua"));
+    let handles = SharedHandles::for_test(fix);
+    let app = routes::router(routes::AppState::for_test(handles.clone()));
+    for _ in 0..2 {
+        let get = || jmap_call(&app, "Mailbox/get", json!({"accountId":"a"}), "g");
+        let before = get().await;
+        assert_eq!(before["methodResponses"][0][1]["list"][0]["sortOrder"], -1);
+        // The fixture exception must not relax validation of client writes.
+        let write = jmap_call(
+            &app,
+            "Mailbox/set",
+            json!({
+                "accountId":"a", "update":{"in":{"sortOrder":-3}}
+            }),
+            "s",
+        )
+        .await;
+        assert_eq!(
+            write["methodResponses"][0][1]["notUpdated"]["in"]["type"],
+            "invalidProperties"
+        );
+        let (status, body) = step(&app, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let after = get().await;
+        let rows = &after["methodResponses"][0][1]["list"];
+        assert_eq!(rows[0]["sortOrder"], -2);
+        assert_eq!(rows[1]["sortOrder"], 1_i64 << 53);
+        let emails = jmap_call(&app, "Email/get", json!({"accountId":"a"}), "e").await;
+        let messages = emails["methodResponses"][0][1]["list"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+        assert!(
+            messages
+                .iter()
+                .all(|m| m["attachments"][0]["blobId"] == "shared")
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/jmap/download/a/shared/message.eml")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.into_body().bytes().await.unwrap().as_ref(),
+            include_bytes!("../fixtures/blobs/sample.txt")
+        );
+        let reset = app
+            .clone()
+            .oneshot(
+                Request::post("/test/fixture/reset")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reset.status(), StatusCode::NO_CONTENT);
+    }
+}

@@ -375,6 +375,41 @@ async fn gmail_watch_filters_message_history() {
 }
 
 #[tokio::test]
+async fn gmail_watch_quirks_control_registration_and_changes_independently() {
+    for silent in [false, true] {
+        for unfiltered in [false, true] {
+            let source = format!(
+                "{}\nquirks({{ gmail = {{ silent_watch = {silent}, unfiltered_watch = {unfiltered} }} }})",
+                include_str!("../fixtures/jmap-incremental.lua")
+            );
+            let (admin, gmail, _, shared) =
+                routers_for(lua::load_source(&source, "@watch").unwrap());
+            let sink = "/test/gmail/pubsub/messages";
+            for n in 1..=2 {
+                let response = post(
+                    &gmail,
+                    "/gmail/v1/users/me/watch",
+                    json!({"labelIds":["STARRED"]}),
+                )
+                .await;
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    get(&admin, sink).await.as_array().unwrap().len(),
+                    if silent { 0 } else { n }
+                );
+            }
+            let watch = shared.push.gmail_watch_get("account-1").unwrap();
+            assert_eq!(watch.label_ids, ["STARRED"]);
+            step(&admin, "new").await;
+            let count = usize::from(!silent) * 2 + usize::from(unfiltered);
+            assert_eq!(get(&admin, sink).await.as_array().unwrap().len(), count);
+            step(&admin, "change").await;
+            assert_eq!(get(&admin, sink).await.as_array().unwrap().len(), count + 1);
+        }
+    }
+}
+
+#[tokio::test]
 async fn gmail_no_pubsub_without_watch() {
     let (jmap, _gmail, _graph, _shared) = routers();
     // No watch registered: a mutation publishes nothing.

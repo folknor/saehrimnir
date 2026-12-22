@@ -411,7 +411,7 @@ the sources in `m:ItemIds/t:ItemId` and request
 replacement ids. See [ews-mixed-moves.toml](../../fixtures/ews-mixed-moves.toml).
 
 A mailbox folder handle is `ews.` plus the lowercase hex of its
-REST id. A moved message has a decimal move count suffix. Use the
+REST id. By default a moved message has a decimal move count suffix. Use the
 current `ItemId` to avoid `ErrorItemNotFound`. A `FolderId` accepts
 only the base handle, even if a message shares the REST id. Public
 ids cannot start with `ews.`. Only public-folder rights are checked.
@@ -531,7 +531,12 @@ same transition produce one move event. Other membership changes produce creates
 and deletes per affected folder, and an item still in a folder produces a
 modify event when the transition touches it.
 
-As in [Exchange message moves](https://learn.microsoft.com/en-us/exchange/client-developer/exchange-web-services/how-to-move-and-copy-email-messages-by-using-ews-in-exchange),
+With [`quirks.ews.stable_move_ids`](../fixture-format.md#server-quirks)
+enabled, a mailbox folder change keeps the base message handle.
+`ItemId` and `OldItemId` are identical and the folder ids still differ.
+Public-folder moves keep their usual rules.
+
+By default, as in [Exchange message moves](https://learn.microsoft.com/en-us/exchange/client-developer/exchange-web-services/how-to-move-and-copy-email-messages-by-using-ews-in-exchange),
 `OldItemId` identifies the source and `ItemId` gives the replacement.
 The mock keeps the Graph REST id and adds `.1`, `.2`, and so on to the
 base EWS handle on successive moves, including moves back. Only a

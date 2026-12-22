@@ -21,6 +21,14 @@ use http::StatusCode;
 use crate::oauth::BearerFailure;
 use crate::shared::SharedHandles;
 
+/// Fixture opt-ins under `[quirks.gmail]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Quirks {
+    pub silent_watch: bool,
+    pub unfiltered_watch: bool,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     /// Shared handle bag: fixture, dispatcher, request log,

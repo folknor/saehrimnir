@@ -72,7 +72,7 @@ yourself. The server does not rewrite links when it binds a port.
 | `content_type` | Defaults to `application/octet-stream`. No control characters. |
 | `latency_ms` | Delay before the response, added to the latency knob's `download` tag. |
 | `status` | A 4xx / 5xx answered instead of the file (an expired or missing link). |
-| `truncate_at` | Use a positive byte offset below the file size. Zero fails fixture loading. Exclusive with `status`. |
+| `truncate_at` | Use a positive byte offset below the file size. Zero requires the `truncate_at_zero` quirk. Exclusive with `status`. |
 
 Downloads are static: no protocol mutates them, and
 `POST /test/fixture/reset` has nothing to rewind.
@@ -102,6 +102,17 @@ Downloads are static: no protocol mutates them, and
   so a client that resumes from where the transfer stopped (with or
   without `If-Range: <etag>`) finishes the file. A client that restarts
   from zero is cut again.
+
+Two [server quirks](fixture-format.md#server-quirks) change these responses.
+Set either switch under `[quirks.downloads]`.
+
+- `truncate_at_zero = true` allows `truncate_at = 0` on a nonempty file.
+  A full GET or a range starting at zero receives the headers and
+  then EOF before any body bytes. Retrying from zero fails again.
+  A satisfiable range starting later completes.
+- `empty_suffix_206 = true` makes a positive suffix such as `bytes=-1`
+  on an empty file return 206 with `Content-Range: bytes 0-0/0` and
+  no bytes. `bytes=-0` and `bytes=0-` still return 416 on that file.
 
 Both GET and HEAD record a `download` row using the GET command.
 See [file download log entries](request-log.md#file-downloads).

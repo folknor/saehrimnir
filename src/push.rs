@@ -260,6 +260,7 @@ pub(crate) struct GraphSubscription {
 }
 
 struct Inner {
+    gmail_quirks: crate::gmail::Quirks,
     /// Monotonic id source for minted ids (Pub/Sub messageId, Graph
     /// subscription id). Process-scoped; deterministic per call order.
     seq: AtomicU64,
@@ -297,8 +298,13 @@ impl Default for PushHub {
 
 impl PushHub {
     pub fn new() -> Self {
+        Self::with_gmail_quirks(crate::gmail::Quirks::default())
+    }
+
+    pub(crate) fn with_gmail_quirks(gmail_quirks: crate::gmail::Quirks) -> Self {
         Self {
             inner: Arc::new(Inner {
+                gmail_quirks,
                 seq: AtomicU64::new(1),
                 jmap_ws: Mutex::new(Vec::new()),
                 imap_idle: Mutex::new(Vec::new()),
@@ -371,7 +377,8 @@ impl PushHub {
             .insert(watch.account_id.clone(), watch);
     }
 
-    /// Register or renew a watch and publish its current history checkpoint.
+    /// Register or renew a watch. Publish its current checkpoint unless
+    /// the fixture suppresses registration notifications.
     pub(crate) fn gmail_watch_register(&self, watch: GmailWatch, email: &str, history_id: u64) {
         let mut watches = self
             .inner
@@ -381,6 +388,9 @@ impl PushHub {
         let account_id = watch.account_id.clone();
         let subscription = watch.topic_name.replace("/topics/", "/subscriptions/");
         watches.insert(account_id.clone(), watch);
+        if self.inner.gmail_quirks.silent_watch {
+            return;
+        }
         let envelope = self.pubsub_envelope(email, history_id, &subscription);
         self.publish_pubsub(envelope, &account_id);
     }
@@ -655,7 +665,8 @@ impl PushHub {
         let Some(watch) = self.gmail_watch_get(&p.account_id) else {
             return;
         };
-        if !watch.label_ids.is_empty()
+        if !self.inner.gmail_quirks.unfiltered_watch
+            && !watch.label_ids.is_empty()
             && !p.gmail_change_labels.iter().any(|labels| {
                 let overlaps = labels.iter().any(|label| watch.label_ids.contains(label));
                 overlaps != watch.exclude_labels

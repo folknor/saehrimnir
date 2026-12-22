@@ -1016,10 +1016,22 @@ async fn streaming_mixed_case_draft_is_created_without_new_mail() {
 
 #[tokio::test]
 async fn streaming_item_move_carries_both_folders_and_ignores_unrelated_folder_changes() {
+    check_streaming_move(false).await;
+}
+
+#[tokio::test]
+async fn stable_move_ids_keep_the_source_handle_in_streaming_events() {
+    check_streaming_move(true).await;
+}
+
+async fn check_streaming_move(stable: bool) {
     use saehrimnir::fixture::{ChangeOp, ChangeStep};
     use saehrimnir::graph::exchange_ids;
 
-    let shared = handle_for("fixtures/ews-mixed-moves.toml");
+    let mut fixture =
+        saehrimnir::fixture::load(std::path::Path::new("fixtures/ews-mixed-moves.toml")).unwrap();
+    fixture.quirks.ews.stable_move_ids = stable;
+    let shared = SharedHandles::for_test(fixture);
     let admin = saehrimnir::routes::router(saehrimnir::routes::AppState::for_test(shared.clone()));
     let app = ews::router(ews::AppState::for_test(shared.clone()));
     let id = deliver_for_streaming(&admin, "inbox", &[]).await;
@@ -1064,11 +1076,16 @@ async fn streaming_item_move_carries_both_folders_and_ignores_unrelated_folder_c
     let (_, out) = post(app.clone(), "/EWS/Exchange.asmx", &poll).await;
     assert!(out.contains("<t:MovedEvent>"), "{out}");
     let item = exchange_ids::encode(&id);
+    let target = if stable {
+        item.clone()
+    } else {
+        format!("{item}.1")
+    };
     let inbox = exchange_ids::encode("inbox");
     let archive = exchange_ids::encode("archive");
     assert!(
         out.contains(&format!(
-            "<t:ItemId Id=\"{item}.1\"/><t:ParentFolderId Id=\"{archive}\"/>\
+            "<t:ItemId Id=\"{target}\"/><t:ParentFolderId Id=\"{archive}\"/>\
 <t:OldItemId Id=\"{item}\"/><t:OldParentFolderId Id=\"{inbox}\"/></t:MovedEvent>"
         )),
         "{out}"

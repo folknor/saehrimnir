@@ -1707,7 +1707,13 @@ fn apply_change_step(
                 let account = clone.account_id.clone();
                 let no_creations = crate::jmap_scope::CreatedIds::default();
                 let scope = crate::jmap_scope::SetScope::new(&account, &no_creations);
-                if let Err(err) = crate::jmap::apply_mailbox_patch(fix, scope, &mut clone, patch) {
+                if let Err(err) = crate::jmap::apply_mailbox_patch(
+                    fix,
+                    scope,
+                    &mut clone,
+                    patch,
+                    fix.quirks.fixture.out_of_range_sort_order,
+                ) {
                     return Err(step_apply_error(
                         &step.id,
                         i,

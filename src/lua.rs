@@ -201,7 +201,7 @@ fn load_source_with_files(
     fixture.identity = FixtureIdentity::of_source(source.as_bytes());
     // Announce triggers name change-script steps, and the script is
     // attached after normalization on the Lua path.
-    fixture::validate_announce_triggers(&fixture)?;
+    fixture::validate_script(&fixture)?;
     let dispatcher = Dispatcher::new(state, handlers);
     Ok((fixture, dispatcher))
 }
@@ -240,6 +240,7 @@ struct LuaExtras {
 struct Builder {
     files: fixture::FixtureFiles,
     name: Option<String>,
+    quirks: Option<fixture::RawQuirks>,
     imap: Option<crate::fixture::ImapConfig>,
     state_token: Option<String>,
     accounts: Vec<RawAccount>,
@@ -309,6 +310,7 @@ impl Builder {
         }
         let raw = RawFixture {
             name,
+            quirks: self.quirks.unwrap_or_default(),
             imap: self.imap.unwrap_or_default(),
             state: self.state_token,
             accounts: self.accounts,
@@ -352,6 +354,7 @@ impl Builder {
 fn install_builders(state: &mut State) -> dellingr::Result<()> {
     const BUILDERS: &[(&str, RustFunc)] = &[
         ("fixture", builder_fixture),
+        ("quirks", builder_quirks),
         ("account", builder_account),
         ("oauth", builder_oauth),
         ("jmap", builder_jmap),
@@ -499,6 +502,39 @@ fn builder_fixture(state: &mut State) -> dellingr::Result<u8> {
     }
     builder.name = Some(name);
     builder.state_token = state_token;
+    Ok(0)
+}
+
+/// Read every key, including unknown ones, so Serde checks exactly the
+/// same group and option names as TOML. Only two levels of tables are
+/// allowed, even for cyclic Lua input.
+fn builder_quirks(state: &mut State) -> dellingr::Result<u8> {
+    require_one_table_arg(state, "quirks")?;
+    if builder_mut(state)?.quirks.is_some() {
+        return fail(state, "quirks may only be called once");
+    }
+    let mut groups = fixture::RawQuirks::new();
+    state.push_nil()?;
+    while state.table_next(1)? {
+        if state.typ(-2) != LuaType::String || state.typ(-1) != LuaType::Table {
+            return fail(state, "quirks requires named tables");
+        }
+        let group = state.to_string(-2)?;
+        let mut options = std::collections::BTreeMap::new();
+        state.push_nil()?;
+        // The group table sits below the current key.
+        while state.table_next(-2)? {
+            if state.typ(-2) != LuaType::String || state.typ(-1) != LuaType::Boolean {
+                return fail(state, format!("quirks.{group} requires named booleans"));
+            }
+            options.insert(state.to_string(-2)?, state.to_boolean(-1));
+            state.pop(1)?;
+        }
+        state.pop(2)?; // terminal nil and group table
+        groups.insert(group, options);
+    }
+    state.pop(1)?;
+    builder_mut(state)?.quirks = Some(groups);
     Ok(0)
 }
 

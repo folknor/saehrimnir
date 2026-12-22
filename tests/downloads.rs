@@ -400,3 +400,61 @@ fn lua_twin_matches_toml() {
 
 #[path = "support/tls.rs"]
 mod tls_client;
+
+#[tokio::test]
+async fn zero_cut_sends_headers_then_closes_before_the_first_byte() {
+    let shared = SharedHandles::for_test(fixture::load(Path::new("fixtures/quirks.toml")).unwrap());
+    let app = routes::router(routes::AppState::for_test(shared.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(saehrimnir::listener::serve_http(listener, app, rx));
+    for (range, status) in [("", "200"), ("Range: bytes=0-\r\n", "206")] {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!("GET /files/cut HTTP/1.1\r\nHost: x\r\n{range}\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            stream.read_to_string(&mut raw),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let (headers, body) = raw.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with(&format!("HTTP/1.1 {status}")), "{raw}");
+        assert!(
+            headers.to_ascii_lowercase().contains("content-length: 100"),
+            "{raw}"
+        );
+        assert!(body.is_empty());
+    }
+    let (status, _, bytes) = get_with(&shared, "/files/cut", Some("bytes=1-")).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(bytes.len(), 99);
+}
+
+#[tokio::test]
+async fn empty_suffix_quirk_only_affects_positive_suffixes() {
+    let fix = saehrimnir::lua::load_source(
+        r#"
+        fixture({ name = "empty" })
+        quirks({ downloads = { empty_suffix_206 = true } })
+        account({ id = "a", name = "a@example.test" })
+        download({ id = "empty", size = 0 })
+        "#,
+        "@empty",
+    )
+    .unwrap();
+    let s = SharedHandles::for_test(fix);
+    let (status, h, body) = get_with(&s, "/files/empty", Some("bytes=-1")).await;
+    assert_eq!(status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(hv(&h, header::CONTENT_RANGE), "bytes 0-0/0");
+    assert!(body.is_empty());
+    for range in ["bytes=-0", "bytes=0-"] {
+        assert_eq!(
+            get_with(&s, "/files/empty", Some(range)).await.0,
+            StatusCode::RANGE_NOT_SATISFIABLE
+        );
+    }
+}

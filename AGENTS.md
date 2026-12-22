@@ -57,8 +57,14 @@ reaching for the siblings (`../ratatoskr`, `../brokkr`).
 - Each protocol projects its own wire shape from the canonical types
   in `src/fixture.rs`, and a write through any protocol is visible
   through every other.
-- Writes store or refuse. They do not silently drop what the client
-  sent.
+- By default writes store or refuse. Odd server output, lenient
+  parsing and successful writes that lose data are intentional client
+  test cases only when explicitly enabled. Preserve these opt-ins and
+  test both settings. See "Server quirks" in `docs/fixture-format.md`.
+  Add a boolean to the owning protocol's `Quirks` struct and read
+  `fixture.quirks.<protocol>.<field>` at the narrowest point. Both
+  loaders use the same schema. Keep account scope, transitions and
+  harness safety intact in every mode.
 
 ## Layout
 

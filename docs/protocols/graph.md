@@ -1117,6 +1117,10 @@ A missing or foreign id fails only that entry.
   still works as a folder id and translates back as the folder after
   the message moves. Suffixed handles identify messages only.
 
+With [`quirks.ews.stable_move_ids`](../fixture-format.md#server-quirks)
+enabled, moves within an account leave the message at its base handle
+in both translation directions. A suffixed message handle fails.
+
 ## Lua hooks and request logging
 
 See [Graph commands and request fields](../lua.md#graph-commands)

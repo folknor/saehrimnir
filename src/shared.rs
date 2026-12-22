@@ -115,10 +115,11 @@ impl Drop for FixtureWriteGuard<'_> {
 
 pub fn handle(mut fixture: Fixture) -> FixtureHandle {
     fixture.observed.ews = Some(crate::push::ews::MailState::new(&fixture));
+    let push = PushHub::with_gmail_quirks(fixture.quirks.gmail);
     Arc::new(FixtureLock {
         fixture: RwLock::new(fixture),
         publication: Mutex::new(()),
-        push: PushHub::new(),
+        push,
     })
 }
 

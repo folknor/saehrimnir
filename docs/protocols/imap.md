@@ -679,7 +679,10 @@ The authenticated list also appears in the LOGIN or AUTHENTICATE
 completion. Tokens and suppressed flags must be nonempty printable
 ASCII without spaces. The server advertises the tokens literally,
 including STARTTLS if specified. The `LITERAL+` and `LITERAL-` tokens
-also control framing. A list cannot contain both.
+also control framing. A list containing both fails loading unless
+[`quirks.imap.conflicting_literals`](../fixture-format.md#server-quirks)
+is true. Then both are advertised and the first one in the active
+list determines the literal size rule.
 
 - `list_children = true` adds `\HasChildren` or `\HasNoChildren` based
   on visible paths.

@@ -304,6 +304,11 @@ labels. An empty or omitted list accepts all Gmail history changes.
 Only `"exclude"` selects exclusion. The default topic is
 `projects/saehrimnir/topics/mock`.
 
+For [server quirks](../fixture-format.md#server-quirks) under
+`[quirks.gmail]`, set `silent_watch = true` to suppress the registration
+and renewal notification. Set `unfiltered_watch = true` to store the
+label filter but ignore it during delivery. Neither changes history.
+
 A state advance publishes to a watching account only when that account's
 own transition carries Gmail history (a message added or deleted, or a
 label change), so a calendar-, contact- or identity-only step moves

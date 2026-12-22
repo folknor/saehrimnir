@@ -43,6 +43,11 @@ use http::StatusCode;
 use crate::oauth::BearerFailure;
 use crate::shared::SharedHandles;
 
+/// Fixture opt-ins under `[quirks.gcal]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Quirks {}
+
 #[derive(Clone)]
 pub struct AppState {
     pub shared: SharedHandles,

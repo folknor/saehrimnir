@@ -345,7 +345,8 @@ discovery, EWS, OAuth and admin calls have no general protocol delay.
 `POST /test/fixture/reset` returns 204 on success. Pause the client
 and other admin requests first, let pending callbacks finish or discard
 them, and clear client sync state. Reset restores the post-load image,
-including data tokens. It does not reread the fixture or its files.
+including data tokens and [server quirks](fixture-format.md#server-quirks).
+It does not reread the fixture or its files.
 Restart for a fresh process or after editing a scenario.
 
 - The change cursor, announce counts and Lua `call_index` counters

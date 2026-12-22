@@ -57,6 +57,11 @@ use serde_json::{Value, json};
 use crate::oauth::BearerFailure;
 use crate::shared::SharedHandles;
 
+/// Fixture opt-ins under `[quirks.graph]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Quirks {}
+
 #[derive(Clone)]
 pub struct AppState {
     /// Shared handle bag: fixture, dispatcher, request log,

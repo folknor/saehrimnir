@@ -42,6 +42,20 @@ and check spellings carefully. Extra keys can be ignored.
 - Builders and hook registration run at load. Calling a builder inside
   a callback does not edit the live dataset.
 
+## Server quirks
+
+Call `quirks` once to enable persistent, fixture-wide exceptions.
+For example, to register a Gmail watch without the initial notification
+and receive later changes regardless of the watch filter, use
+
+```lua
+quirks({ gmail = { silent_watch = true, unfiltered_watch = true } })
+```
+
+See the [switch list and TOML equivalent](fixture-format.md#server-quirks).
+Unknown keys in these tables fail loading. A reset keeps the switches
+and clears the watch. Register it again for the next run.
+
 ## Generate bulk data
 
 The following calls can follow the account and Inbox declarations above.

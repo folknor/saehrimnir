@@ -3852,3 +3852,34 @@ async fn rename_onto_a_vacated_path_advances_parent_and_child_uidvalidity() {
         assert!(out.contains(expected), "missing {expected:?}: {out}");
     }
 }
+
+#[tokio::test]
+async fn conflicting_literal_quirk_uses_the_first_advertised_token() {
+    for (first, second, result) in [
+        ("LITERAL+", "LITERAL-", "b OK [APPENDUID"),
+        ("LITERAL-", "LITERAL+", "b BAD [TOOBIG]"),
+    ] {
+        let script = format!(
+            r#"
+            fixture({{ name = "conflict" }})
+            account({{ id = "a", name = "u@example.org" }})
+            mailbox({{ id = "in", name = "Inbox", role = "inbox" }})
+            quirks({{ imap = {{ conflicting_literals = true }} }})
+            imap({{ authenticated_capabilities = {{"IMAP4rev1", "{first}", "{second}"}} }})
+        "#
+        );
+        let fix = saehrimnir::lua::load_source(&script, "@conflict").unwrap();
+        let message = format!("Subject: x\r\n\r\n{}", "x".repeat(4097));
+        let commands = format!(
+            "a LOGIN u pw\r\nb APPEND INBOX {{{}+}}\r\n{message}\r\nc LOGOUT\r\n",
+            message.len()
+        );
+        let out = run_with_loaded_fixture(fix, commands.as_bytes()).await;
+        assert!(
+            out.contains(&format!("a OK [CAPABILITY IMAP4rev1 {first} {second}]")),
+            "{out}"
+        );
+        assert!(out.contains(result), "{out}");
+        assert!(out.contains("c OK"), "{out}");
+    }
+}

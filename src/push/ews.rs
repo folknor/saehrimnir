@@ -274,7 +274,8 @@ fn item_events(fixture: &Fixture, presence: &[Presence]) -> BTreeMap<String, Vec
             .and_then(|place| current.get(&(item_id, place.account_id.as_str())))
             .copied();
         if let Some((account, from, to)) = change.ews_move() {
-            // The transition has already advanced this item's generation.
+            // Stable ids keep both generations at zero. Otherwise
+            // the transition already advanced this item's generation.
             // Freeze both ends before another transition can move it again.
             let generation = fixture.ews_generation(account, item_id);
             events
@@ -285,7 +286,7 @@ fn item_events(fixture: &Fixture, presence: &[Presence]) -> BTreeMap<String, Vec
                     object: EventObject::Item(exchange_ids::item_handle(item_id, generation)),
                     parent: FolderId::Mailbox(to.to_string()),
                     old: Some((
-                        exchange_ids::item_handle(item_id, generation - 1),
+                        exchange_ids::item_handle(item_id, generation.saturating_sub(1)),
                         FolderId::Mailbox(from.to_string()),
                     )),
                 });

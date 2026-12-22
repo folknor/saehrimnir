@@ -281,6 +281,29 @@ async fn queued_moves_keep_each_handle_through_draft_replacement_and_deletion() 
 }
 
 #[tokio::test]
+async fn stable_move_ids_keep_graph_translation_in_sync_with_ews() {
+    let mut fixture =
+        saehrimnir::fixture::load(std::path::Path::new("fixtures/ews-mixed-moves.toml")).unwrap();
+    fixture.quirks.ews.stable_move_ids = true;
+    let app = app(&SharedHandles::for_test(fixture));
+    let base = encode("m-rich");
+    for folder in ["archive", "inbox"] {
+        move_rich(&app, folder).await;
+        assert_eq!(rich_handle(&app).await, base);
+        let (_, v) = translate(
+            &app,
+            "me",
+            &[&base, &format!("{base}.1")],
+            "ewsId",
+            "restId",
+        )
+        .await;
+        assert_eq!(v["value"][0]["targetId"], "m-rich");
+        assert!(v["value"][1].get("errorDetails").is_some());
+    }
+}
+
+#[tokio::test]
 async fn moves_without_subscribers_replay_after_reset() {
     let h = handle();
     let app = app(&h);

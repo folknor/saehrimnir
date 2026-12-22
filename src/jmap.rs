@@ -90,6 +90,11 @@ use crate::jmap_query::{Collation, Comparator, QueryKind, QueryWindow, unsupport
 use crate::jmap_scope::{CreatedIds, SetScope};
 use crate::shared::FixtureHandle;
 
+/// Fixture opt-ins under `[quirks.jmap]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Quirks {}
+
 pub(crate) const STALWART_CAPABILITY: &str = "urn:stalwart:jmap";
 
 /// Wire-level request envelope.
@@ -3580,7 +3585,7 @@ fn apply_mailbox_set(
             .iter()
             .find(|(_, i, _)| *i == idx)
             .map_or_else(|| fix.mailboxes[idx].clone(), |(_, _, m)| m.clone());
-        let result = apply_mailbox_patch(fix, scope, &mut clone, patch).and_then(|()| {
+        let result = apply_mailbox_patch(fix, scope, &mut clone, patch, false).and_then(|()| {
             if sequential {
                 let mut candidate = fix.mailboxes.clone();
                 candidate[idx] = clone.clone();
@@ -3826,6 +3831,7 @@ pub(crate) fn apply_mailbox_patch(
     scope: SetScope<'_>,
     mailbox: &mut Mailbox,
     patch: &Value,
+    allow_out_of_range_sort_order: bool,
 ) -> Result<(), Value> {
     let entries = parse_patch(patch)?;
     // Pointer-validity pass first (`invalidPatch`), then the record
@@ -3886,6 +3892,9 @@ pub(crate) fn apply_mailbox_patch(
                 }
             }
             "sortOrder" if value.is_null() => mailbox.sort_order = None,
+            "sortOrder" if allow_out_of_range_sort_order && value.is_i64() => {
+                mailbox.sort_order = value.as_i64();
+            }
             "sortOrder" => mailbox.sort_order = Some(mailbox_sort_order(value)?),
             "isSubscribed" => mailbox.is_subscribed = mailbox_subscription(value)?,
             "role" => mailbox.role = mailbox_role(value)?,
@@ -4211,6 +4220,7 @@ mod tests {
         let ts = utc_ymd_hms(2026, 1, 15, 10, 0, 0).unwrap();
         Fixture {
             name: "t".into(),
+            quirks: Default::default(),
             imap: crate::fixture::ImapConfig::default(),
             identity: crate::fixture::FixtureIdentity::default(),
             reset_epoch: 0,
@@ -4593,6 +4603,7 @@ mod tests {
         let mk = |y, m, d, hh| utc_ymd_hms(y, m, d, hh, 0, 0).unwrap();
         Fixture {
             name: "q".into(),
+            quirks: Default::default(),
             imap: crate::fixture::ImapConfig::default(),
             identity: crate::fixture::FixtureIdentity::default(),
             reset_epoch: 0,
@@ -5045,6 +5056,7 @@ mod tests {
         let sent = utc_ymd_hms(2026, 1, 15, 9, 59, 50).unwrap();
         Fixture {
             name: "g".into(),
+            quirks: Default::default(),
             imap: crate::fixture::ImapConfig::default(),
             identity: crate::fixture::FixtureIdentity::default(),
             reset_epoch: 0,

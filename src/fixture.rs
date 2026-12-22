@@ -121,6 +121,7 @@ use std::path::{Path, PathBuf};
 
 use jiff::Timestamp;
 use serde::Deserialize;
+use serde::de::IntoDeserializer;
 
 mod calendar_address;
 pub use calendar_address::CalendarAddress;
@@ -214,8 +215,36 @@ fn absolutise(path: &Path) -> String {
     }
 }
 
+/// Require named groups and switches in both loaders. Deserializing
+/// directly into structs would also accept positional TOML arrays.
+pub(crate) type RawQuirks = BTreeMap<String, BTreeMap<String, bool>>;
+
+/// Fixture-wide, immutable fault settings. Each protocol owns its own
+/// fields. Adding a boolean there updates both loaders (see docs/fixture-format.md).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Quirks {
+    pub fixture: FixtureQuirks,
+    pub caldav: crate::caldav::Quirks,
+    pub downloads: crate::downloads::Quirks,
+    pub ews: crate::ews::Quirks,
+    pub gcal: crate::gcal::Quirks,
+    pub gmail: crate::gmail::Quirks,
+    pub graph: crate::graph::Quirks,
+    pub imap: crate::imap::Quirks,
+    pub jmap: crate::jmap::Quirks,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FixtureQuirks {
+    pub out_of_range_sort_order: bool,
+    pub duplicate_attachment_ids: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fixture {
+    pub quirks: Quirks,
     pub name: String,
     pub imap: ImapConfig,
     /// Source-identity digest of the file this fixture was loaded
@@ -3247,7 +3276,10 @@ impl Fixture {
             };
             // Advance even on a detached fixture, independently of push
             // capture. Each Graph item occurs only once per transition.
-            if let Some((account, _, _)) = change.ews_move() {
+            // Stable handles keep generation zero across all moves.
+            if !self.quirks.ews.stable_move_ids
+                && let Some((account, _, _)) = change.ews_move()
+            {
                 *self
                     .account_logs
                     .ews_moves
@@ -7241,6 +7273,8 @@ pub(crate) fn parse_message_headers(msg: mail_parser::MessageRef<'_>) -> ParsedR
 
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct RawFixture {
+    #[serde(default)]
+    pub(crate) quirks: RawQuirks,
     pub(crate) name: String,
     #[serde(default)]
     pub(crate) imap: ImapConfig,
@@ -8478,11 +8512,11 @@ pub(crate) fn load_toml(path: &Path, files: &mut FixtureFiles) -> Result<Fixture
         toml::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
     let mut fixture = normalize_with_files(raw, files)?;
     fixture.identity = FixtureIdentity::of_source(text.as_bytes()).with_path(path);
-    validate_announce_triggers(&fixture)?;
+    validate_script(&fixture)?;
     Ok(fixture)
 }
 
-/// Cross-check every [`AnnounceTrigger`] against the change script.
+/// Validate scripted mailbox orders and cross-check every [`AnnounceTrigger`].
 ///
 /// Deliberately NOT inside `normalize_with_files`: the Lua loader
 /// normalises before it attaches `change_script` (the script is
@@ -8494,7 +8528,20 @@ pub(crate) fn load_toml(path: &Path, files: &mut FixtureFiles) -> Result<Fixture
 /// runtime no-op. The failure it prevents is the quiet one: a race
 /// gate whose trigger never fires still runs the backfill, still
 /// passes, and proves nothing about the race it was written for.
-pub(crate) fn validate_announce_triggers(fixture: &Fixture) -> Result<(), String> {
+pub(crate) fn validate_script(fixture: &Fixture) -> Result<(), String> {
+    // Lua can declare quirks after change(), so check only once all
+    // builders have run. Updates still go through the patcher at step time.
+    for step in &fixture.change_script {
+        for op in &step.ops {
+            if let ChangeOp::MailboxCreate(mb) = op {
+                fixture
+                    .quirks
+                    .fixture
+                    .check_sort_order(&mb.id, mb.sort_order)
+                    .map_err(|e| format!("change step {:?}: {e}", step.id))?;
+            }
+        }
+    }
     for trigger in &fixture.announce {
         if !fixture.change_script.iter().any(|s| s.id == trigger.step) {
             return Err(format!(
@@ -8512,7 +8559,9 @@ pub(crate) fn validate_announce_triggers(fixture: &Fixture) -> Result<(), String
 /// fixture-file loading goes through [`normalize_with_files`].
 #[cfg(test)]
 pub(crate) fn normalize(raw: RawFixture) -> Result<Fixture, String> {
-    normalize_with_files(raw, &mut FixtureFiles::new("."))
+    let fixture = normalize_with_files(raw, &mut FixtureFiles::new("."))?;
+    validate_script(&fixture)?;
+    Ok(fixture)
 }
 
 /// Track file references at the point of use. Lua normalizes scripted
@@ -8547,10 +8596,12 @@ pub(crate) fn normalize_with_files(
     raw: RawFixture,
     files: &mut FixtureFiles,
 ) -> Result<Fixture, String> {
+    let quirks = Quirks::deserialize(raw.quirks.into_deserializer())
+        .map_err(|e: serde::de::value::Error| format!("quirks: {e}"))?;
     if raw.accounts.is_empty() {
         return Err("fixture must declare at least one `[[account]]`".into());
     }
-    // Reject duplicate account ids before any other validation so
+    // Reject duplicate account ids before resolving any references so
     // the error message is consistent regardless of which other
     // invariants the fixture violates.
     {
@@ -8667,7 +8718,8 @@ pub(crate) fn normalize_with_files(
 
     let mut mb_ids: HashMap<String, ()> = HashMap::new();
     for mb in &raw.mailboxes {
-        check_authored_mailbox(mb)?;
+        check_mailbox_id(mb)?;
+        quirks.fixture.check_sort_order(&mb.id, mb.sort_order)?;
         if mb_ids.insert(mb.id.clone(), ()).is_some() {
             return Err(format!("duplicate mailbox id {:?}", mb.id));
         }
@@ -8714,7 +8766,7 @@ pub(crate) fn normalize_with_files(
         let email = normalize_email(em, &mb_ids, Some(&mb_accounts), Some(&account_ids), files)?;
         emails.push(email);
     }
-    if let Some(why) = blob_ids::load_alias(&emails) {
+    if let Some(why) = blob_ids::load_alias(&emails, quirks.fixture) {
         return Err(why);
     }
 
@@ -8791,9 +8843,10 @@ pub(crate) fn normalize_with_files(
         .iter()
         .chain(&raw.imap.authenticated_capabilities)
     {
-        if tokens
-            .iter()
-            .any(|token| token.eq_ignore_ascii_case("LITERAL+"))
+        if !quirks.imap.conflicting_literals
+            && tokens
+                .iter()
+                .any(|token| token.eq_ignore_ascii_case("LITERAL+"))
             && tokens
                 .iter()
                 .any(|token| token.eq_ignore_ascii_case("LITERAL-"))
@@ -8843,7 +8896,7 @@ pub(crate) fn normalize_with_files(
         });
     }
 
-    let downloads = crate::downloads::normalize(raw.downloads, files)?;
+    let downloads = crate::downloads::normalize(raw.downloads, files, quirks.downloads)?;
     let mut discovery = normalize_discovery(raw.discovery)?;
     discovery.autodiscover_redirects =
         normalize_autodiscover_redirects(raw.autodiscover_redirects)?;
@@ -9386,6 +9439,7 @@ pub(crate) fn normalize_with_files(
     let mut fixture = Fixture {
         observed: Observed::default(),
         name: raw.name,
+        quirks,
         imap: raw.imap,
         // Stamped by the loader that owns the source bytes; normalize
         // only ever sees the parsed `RawFixture`.
@@ -9593,28 +9647,34 @@ pub(crate) fn email_move_op(
     Ok(ChangeOp::EmailMove { id, mailbox_ids })
 }
 
-fn check_authored_mailbox(mailbox: &RawMailbox) -> Result<(), String> {
+fn check_mailbox_id(mailbox: &RawMailbox) -> Result<(), String> {
     // A mailbox id occupies a Graph path segment and must also be usable
     // as a JMAP id and as the payload of an Exchange handle.
     if mailbox.id.is_empty() {
         return Err("mailbox id must be non-empty".into());
     }
-    let max = crate::jmap_query::MAX_JMAP_INT;
-    if let Some(order) = mailbox.sort_order
-        && !(0..=max).contains(&order)
-    {
-        return Err(format!(
-            "mailbox {:?}: sort_order must be between 0 and {max}, got {order}",
-            mailbox.id
-        ));
-    }
     Ok(())
+}
+
+impl FixtureQuirks {
+    fn check_sort_order(self, id: &str, order: Option<i64>) -> Result<(), String> {
+        let max = crate::jmap_query::MAX_JMAP_INT;
+        if !self.out_of_range_sort_order
+            && let Some(order) = order
+            && !(0..=max).contains(&order)
+        {
+            return Err(format!(
+                "mailbox {id:?}: sort_order must be between 0 and {max}, got {order}"
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Build a `MailboxCreate` op. Role string is parsed into the
 /// canonical [`Role`] enum if present.
 pub(crate) fn mailbox_create_op(raw: RawMailbox) -> Result<ChangeOp, String> {
-    check_authored_mailbox(&raw)?;
+    check_mailbox_id(&raw)?;
     if raw.account_id.as_deref() == Some("") {
         return Err(format!(
             "mailbox {:?}: account_id must be non-empty",
@@ -11979,6 +12039,60 @@ display_name = \"Notices\"\nfolder_class = \"\"\n"
         "#;
         let error = crate::lua::load_source(lua, "empty-mailbox").unwrap_err();
         assert!(error.contains("mailbox id must be non-empty"), "{error}");
+    }
+
+    #[test]
+    fn quirks_are_typed_and_checked_in_both_loaders() {
+        let lua = r#"fixture({ name = "test" })
+            account({ id = "a", name = "a@example.org" })"#;
+        for (bad_toml, bad_lua) in [
+            ("[quirks.typo]", "quirks({ typo = {} })"),
+            (
+                "[quirks.jmap]\ntypo = true",
+                "quirks({ jmap = { typo = true } })",
+            ),
+            (
+                "[quirks.fixture]\ntypo = false",
+                "quirks({ fixture = { typo = false } })",
+            ),
+            (
+                "[quirks.gmail]\nsilent_watch = 1",
+                "quirks({ gmail = { silent_watch = 1 } })",
+            ),
+            ("[quirks]\ngmail = true", "quirks({ gmail = true })"),
+            ("[quirks]\n[quirks]", "quirks({})\nquirks({})"),
+        ] {
+            parse(&format!("{MINIMAL}\n{bad_toml}")).expect_err(bad_toml);
+            crate::lua::load_source(&format!("{lua}\n{bad_lua}"), "test").expect_err(bad_lua);
+        }
+        for invalid in ["quirks = []", "quirks.fixture = [true, true]"] {
+            parse(&format!("{invalid}\n{MINIMAL}")).expect_err(invalid);
+        }
+        assert_eq!(parse(MINIMAL).unwrap().quirks, Quirks::default());
+        let settings = parse(&format!(
+            "{MINIMAL}\n[quirks.ews]\nstable_move_ids = true\n[quirks.gmail]\nsilent_watch = false"
+        ))
+        .unwrap();
+        assert!(settings.quirks.ews.stable_move_ids);
+        assert!(!settings.quirks.gmail.silent_watch);
+    }
+
+    #[test]
+    fn conflicting_literal_quirk_preserves_order_and_other_checks() {
+        let source = format!(
+            r#"{MINIMAL}
+            [imap]
+            authenticated_capabilities = ["LITERAL-", "LITERAL+"]
+        "#
+        );
+        assert!(parse(&source).unwrap_err().contains("LITERAL+"));
+        let enabled = format!("{source}\n[quirks.imap]\nconflicting_literals = true");
+        let fixture = parse(&enabled).unwrap();
+        assert_eq!(
+            fixture.imap.authenticated_capabilities.unwrap(),
+            ["LITERAL-", "LITERAL+"]
+        );
+        assert!(parse(&enabled.replace("LITERAL+", "bad token")).is_err());
     }
 
     #[test]

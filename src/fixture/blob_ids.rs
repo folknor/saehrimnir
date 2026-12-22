@@ -13,7 +13,7 @@
 //! id by scanning, so such a pair would serve one email's bytes under an
 //! id advertised for the other.
 //!
-//! Authored attachments must also be distinct within an account, even
+//! By default authored attachments must be distinct within an account, even
 //! on messages hidden by IMAP `\Deleted` that can become visible again.
 //! A JMAP client can still reference an existing blob on multiple emails.
 //!
@@ -127,7 +127,7 @@ fn authored_attachments(e: &Email) -> &[super::Attachment] {
 }
 
 /// The first alias among a freshly loaded fixture's emails.
-pub(crate) fn load_alias(emails: &[Email]) -> Option<String> {
+pub(crate) fn load_alias(emails: &[Email], quirks: super::FixtureQuirks) -> Option<String> {
     let ids: HashSet<&str> = emails.iter().map(|e| e.id.as_str()).collect();
     let mut attachments = HashMap::new();
     for e in emails {
@@ -136,6 +136,9 @@ pub(crate) fn load_alias(emails: &[Email]) -> Option<String> {
         }
         if let Some(why) = attachment_alias(e, authored_attachments(e), |id| ids.contains(id)) {
             return Some(why);
+        }
+        if quirks.duplicate_attachment_ids {
+            continue;
         }
         for a in authored_attachments(e) {
             let key = (&e.account_id, &a.blob_id);
@@ -230,8 +233,13 @@ impl Fixture {
         }
         let attachments = authored_attachments(email);
         for a in attachments {
-            if let Some(other) = self
-                .emails_for(&email.account_id)
+            // The opt-in only relaxes the check between mailbox emails.
+            // Public items still reserve the ids they will restore.
+            let live = (!self.quirks.fixture.duplicate_attachment_ids)
+                .then(|| self.emails_for(&email.account_id));
+            if let Some(other) = live
+                .into_iter()
+                .flatten()
                 .chain(self.carried_emails())
                 .find(|e| e.attachments.iter().any(|b| b.blob_id == a.blob_id))
             {
@@ -378,7 +386,7 @@ mod tests {
     fn loader_refuses_an_authored_attachment_spelling_a_generated_id() {
         let f = attach_fixture();
         assert!(
-            load_alias(&f.emails).is_none(),
+            load_alias(&f.emails, f.quirks.fixture).is_none(),
             "the shipped fixture is clean"
         );
         for spelled in [
@@ -388,7 +396,7 @@ mod tests {
         ] {
             let mut e = f.emails[0].clone();
             e.attachments[0].blob_id = spelled.to_string();
-            let err = load_alias(&[e]).expect(spelled);
+            let err = load_alias(&[e], f.quirks.fixture).expect(spelled);
             assert!(err.contains(spelled), "{err}");
         }
         // Another email's namespace too.
@@ -396,7 +404,19 @@ mod tests {
         other.id = "email-002".to_string();
         let mut e = f.emails[0].clone();
         e.attachments[0].blob_id = "blob-email-002-text".to_string();
-        assert!(load_alias(&[e, other]).is_some());
+        assert!(load_alias(&[e, other], f.quirks.fixture).is_some());
+    }
+
+    #[test]
+    fn duplicate_attachment_quirk_still_protects_generated_ids() {
+        let mut f = attach_fixture();
+        f.quirks.fixture.duplicate_attachment_ids = true;
+        let mut e = f.emails[0].clone();
+        e.id = "fresh".into();
+        e.attachments[0].blob_id = message(&f.emails[0].id);
+        assert!(f.new_email_alias(&e).is_some());
+        f.emails.push(e);
+        assert!(load_alias(&f.emails, f.quirks.fixture).is_some());
     }
 
     #[test]

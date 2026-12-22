@@ -114,6 +114,13 @@ pub const CAPABILITIES: &str = "IMAP4REV1 AUTH=PLAIN AUTH=LOGIN AUTH=XOAUTH2 AUT
 /// `GETACL`.
 pub use crate::mailbox_tree::SHARED_NAMESPACE_PREFIX;
 
+/// Fixture opt-ins under `[quirks.imap]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Quirks {
+    pub conflicting_literals: bool,
+}
+
 /// Reserved password for testing authentication failures. LOGIN and
 /// AUTHENTICATE PLAIN / LOGIN reject this exact, case-sensitive value
 /// with NO [AUTHENTICATIONFAILED] before binding the account.
@@ -6378,6 +6385,7 @@ mod tests {
     fn fixture() -> crate::shared::FixtureHandle {
         crate::shared::handle(Fixture {
             name: "t".into(),
+            quirks: Default::default(),
             imap: crate::fixture::ImapConfig::default(),
             identity: crate::fixture::FixtureIdentity::default(),
             reset_epoch: 0,
@@ -6465,6 +6473,7 @@ mod tests {
         };
         let mut fix = Fixture {
             name: "f".into(),
+            quirks: Default::default(),
             imap: crate::fixture::ImapConfig::default(),
             identity: crate::fixture::FixtureIdentity::default(),
             reset_epoch: 0,

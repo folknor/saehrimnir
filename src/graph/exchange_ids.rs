@@ -7,7 +7,8 @@
 //! returned EWS id back.
 //!
 //! Folders and unmoved messages use `ews.` plus the lowercase hex of
-//! the REST id. A moved message appends its decimal move count. EWS
+//! the REST id. A moved message appends its decimal move count unless
+//! the fixture enables `quirks.ews.stable_move_ids`. EWS
 //! types the base handle by position, so a message and a mailbox may
 //! share a REST id. A suffixed item handle never names a folder.
 //! Hex keeps whitespace and control characters out of the handle.

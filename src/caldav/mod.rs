@@ -94,6 +94,11 @@ use serde_json::json;
 use crate::{dav, fixture::CalDavConfig, shared::SharedHandles};
 use etag::{IfMatchOutcome, if_match as if_match_matches};
 
+/// Fixture opt-ins under `[quirks.caldav]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Quirks {}
+
 #[derive(Clone)]
 pub struct AppState {
     pub shared: SharedHandles,

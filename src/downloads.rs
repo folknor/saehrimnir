@@ -14,11 +14,11 @@
 //! body that stops short (`truncate_at`): the response announces the full
 //! `Content-Length`, sends the first `truncate_at` bytes, then drops the
 //! connection. Single `bytes=` ranges are honoured (206 / 416); the cut
-//! is a file offset, so only a response spanning it is cut and a resume
-//! from the cut point completes the file. Every file carries a strong,
-//! content-derived `ETag`, and a `Range` under a non-matching `If-Range`
-//! is served whole, so a client resumes only the file it started. The
-//! same routes are also served over TLS on the opt-in
+//! is a file offset. Resuming from a positive offset at the cut completes
+//! the file. A staged zero offset cuts every GET starting at zero.
+//! Every file carries a strong, content-derived `ETag`. A `Range` under
+//! a non-matching `If-Range` is served whole, so a client resumes only
+//! the file it started. The same routes are served over TLS on the opt-in
 //! `--files-tls-port` listener (`run.rs`). A query string is ignored.
 //! See `docs/downloads.md`.
 
@@ -33,6 +33,14 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::routes::AppState;
+
+/// Fixture opt-ins under `[quirks.downloads]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Quirks {
+    pub truncate_at_zero: bool,
+    pub empty_suffix_206: bool,
+}
 
 /// The pattern a synthesized (`size`-only) download repeats. Fixed, so
 /// the bytes at any offset are the same on every run.
@@ -157,6 +165,7 @@ pub(crate) struct RawDownload {
 pub(crate) fn normalize(
     raws: Vec<RawDownload>,
     files: &mut crate::fixture::FixtureFiles,
+    quirks: Quirks,
 ) -> Result<BTreeMap<String, Download>, String> {
     let mut out = BTreeMap::new();
     for raw in raws {
@@ -203,9 +212,14 @@ pub(crate) fn normalize(
                 Some(DownloadFailure::Status(s))
             }
             (None, Some(t)) => {
-                if t == 0 || t >= content.len() {
+                if (t == 0 && !quirks.truncate_at_zero) || t >= content.len() {
+                    let requirement = if quirks.truncate_at_zero {
+                        "below"
+                    } else {
+                        "positive and below"
+                    };
                     return Err(format!(
-                        "download {id:?}: truncate_at {t} must be positive and below the file size {}",
+                        "download {id:?}: truncate_at {t} must be {requirement} the file size {}",
                         content.len()
                     ));
                 }
@@ -280,7 +294,7 @@ enum RangeAsk {
 
 /// Parse a single `bytes=` range (RFC 9110 14.2). A multi-range or a
 /// malformed header is ignored, which the RFC permits.
-fn parse_range(value: Option<&str>, total: u64) -> RangeAsk {
+fn parse_range(value: Option<&str>, total: u64, quirks: Quirks) -> RangeAsk {
     let Some(spec) = value.and_then(|v| v.trim().strip_prefix("bytes=")) else {
         return RangeAsk::Whole;
     };
@@ -300,7 +314,9 @@ fn parse_range(value: Option<&str>, total: u64) -> RangeAsk {
     match (first.is_empty(), last.is_empty()) {
         // Suffix range: the last N bytes.
         (true, false) => match parse(last) {
-            Some(n) if n == 0 || total == 0 => RangeAsk::Unsatisfiable,
+            Some(n) if n == 0 || (total == 0 && !quirks.empty_suffix_206) => {
+                RangeAsk::Unsatisfiable
+            }
             Some(n) => RangeAsk::Span(total.saturating_sub(n), total),
             None => RangeAsk::Whole,
         },
@@ -328,9 +344,12 @@ fn parse_range(value: Option<&str>, total: u64) -> RangeAsk {
 
 async fn serve(state: AppState, conn: Option<u64>, headers: &HeaderMap, id: String) -> Response {
     let range_header = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    let found = {
+    let (found, quirks) = {
         let fixture = state.shared.fixture.read().expect("fixture lock poisoned");
-        fixture.downloads.get(&id).cloned()
+        (
+            fixture.downloads.get(&id).cloned(),
+            fixture.quirks.downloads,
+        )
     };
     let outcome = match &found {
         None => "not_found".to_string(),
@@ -371,7 +390,7 @@ async fn serve(state: AppState, conn: Option<u64>, headers: &HeaderMap, id: Stri
         Some(v) if v.trim() != dl.etag => None,
         _ => range_header,
     };
-    let (status, start, end) = match parse_range(range_header, total) {
+    let (status, start, end) = match parse_range(range_header, total, quirks) {
         RangeAsk::Whole => (StatusCode::OK, 0, total),
         RangeAsk::Span(s, e) => (StatusCode::PARTIAL_CONTENT, s, e),
         RangeAsk::Unsatisfiable => {
@@ -389,6 +408,9 @@ async fn serve(state: AppState, conn: Option<u64>, headers: &HeaderMap, id: Stri
     let cut = match dl.failure {
         // The cut lies at a file offset: a response spanning it stops
         // there, and a range starting at or past it (the resume) is whole.
+        // Offset zero stages an abort before any bytes, including on
+        // a retry from zero. Ranges starting later can still succeed.
+        Some(DownloadFailure::TruncateAt(0)) if start == 0 => Some(0),
         Some(DownloadFailure::TruncateAt(t)) if start < t && t < end => Some(t),
         _ => None,
     };
@@ -472,6 +494,7 @@ mod tests {
 
     #[test]
     fn ranges() {
+        let parse_range = |value, total| parse_range(value, total, Quirks::default());
         assert_eq!(parse_range(None, 10), RangeAsk::Whole);
         assert_eq!(parse_range(Some("bytes=2-4"), 10), RangeAsk::Span(2, 5));
         assert_eq!(parse_range(Some("bytes=2-"), 10), RangeAsk::Span(2, 10));
@@ -516,7 +539,7 @@ mod tests {
             let text = format!("name = \"x\"\n[[download]]\n{body}\n");
             let raw: crate::fixture::RawFixture = toml::from_str(&text).unwrap();
             let mut files = crate::fixture::FixtureFiles::new("fixtures");
-            let err = normalize(raw.downloads, &mut files).unwrap_err();
+            let err = normalize(raw.downloads, &mut files, Quirks::default()).unwrap_err();
             assert!(err.contains(want), "{body:?}: {err}");
         }
         let unknown = "name = \"x\"\n[[download]]\nid = \"a\"\nsize = 1\nbogus = 1\n";

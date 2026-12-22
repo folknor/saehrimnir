@@ -88,6 +88,13 @@ const NS: &str = "xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" \
 xmlns:m=\"http://schemas.microsoft.com/exchange/services/2006/messages\" \
 xmlns:t=\"http://schemas.microsoft.com/exchange/services/2006/types\"";
 
+/// Fixture opt-ins under `[quirks.ews]`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Quirks {
+    pub stable_move_ids: bool,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub shared: SharedHandles,
