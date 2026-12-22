@@ -1407,3 +1407,29 @@ async fn revision_round_trips_and_graph_content_edit_clears_it() {
     assert!(body.contains("FN:Changed\r\n"), "{body}");
     assert!(!body.contains("REV:"), "{body}");
 }
+
+#[tokio::test]
+async fn put_request_log_records_vcard_text_under_the_serialized_cap() {
+    use serde_json::json;
+
+    let (app, shared) = shared_router();
+    let path = "/addressbooks/account-1/cf-default/new-contact.vcf";
+    let card = vcard("new-contact");
+    // The CRLF escapes and JSON quotes push this card over the cap.
+    let large = card.replace("Someone", &"A".repeat(4096 - card.len() + "Someone".len()));
+    assert_eq!(large.len(), 4096);
+    let size = json!(&large).to_string().len();
+    for (body, expected) in [
+        (card.clone(), json!({"body": card})),
+        (large, json!({"body": {"truncated": true, "size": size}})),
+    ] {
+        shared.request_log.clear();
+        assert!(call(&app, "PUT", path, &[], &body).await.is_success());
+        let rows = shared.request_log.snapshot();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].command, format!("PUT {path}"));
+        assert_eq!(rows[1].command, rows[0].command);
+        assert_eq!(rows[0].detail, json!({"query": null}));
+        assert_eq!(rows[1].detail, expected);
+    }
+}

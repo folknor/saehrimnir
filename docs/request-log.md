@@ -122,9 +122,17 @@ Calendar and People do so for every request they route, the catchall 404
 included, but not for a request refused for a missing or invalid bearer under
 `[oauth] enforce`.
 
-Some mutating routes add a second, body-carrying row after that one (listed per
-protocol below). Bodies are recorded as `detail.body`; a body whose serialized
-form exceeds 4096 bytes is replaced by `{"truncated": true, "size": N}`.
+The contact and calendar body rows covered by this convention are the People,
+Google Calendar, CardDAV, and Graph routes listed below. Each covered write
+with a readable body appends one row after the normal request row. The second
+row carries the parsed JSON or vCard text as `detail.body`, alongside any
+identifiers the route records. When the JSON serialization of that value
+exceeds 4096 bytes, including quotes and escapes for text, `detail.body` is
+`{"truncated": true, "size": N}` with the serialized byte count. Bodyless
+writes such as delete and move retain their documented identifiers. People
+create/update and Google Calendar create/patch log `detail.body: null` when
+sent an empty body. Gmail's sendAs PATCH uses the same body format. CalDAV
+PUT records only its normal request row.
 
 ### JMAP
 
@@ -241,12 +249,11 @@ row, so only the HTTP-convention row exists.
 ### People
 
 - Every request: the HTTP convention above.
-- Single-person read `GET /v1/people/{id}` appends a second row with an empty
-  `detail`.
+- Single-person read `GET /v1/people/{id}` records only the normal request row.
 - Write verbs append a row: `:createContact` records `detail.body`;
   `:updateContact` records `detail.updatePersonFields` and `detail.body`;
-  `:updateContactPhoto`, `:deleteContactPhoto` and `:deleteContact` record
-  `detail.id`.
+  `:updateContactPhoto` records `detail.id` and, when a body is supplied,
+  `detail.body`; `:deleteContactPhoto` and `:deleteContact` record `detail.id`.
 
 ### CalDAV
 
@@ -261,7 +268,10 @@ row, so only the HTTP-convention row exists.
 
 ### CardDAV
 
-Every request: the HTTP convention above. No second rows.
+- Every request: the HTTP convention above.
+- A PUT handled by the contact write route with nonempty UTF-8 text appends
+  a row with `detail.body` as the vCard string or truncation marker. The row
+  is recorded before vCard validation and write preconditions.
 
 ### EWS
 

@@ -290,6 +290,11 @@ Every write is recorded in the fixture change log. MOVE records one account-wide
 update, a removal from the source book, and a creation in the
 destination book.
 
+## Request log
+
+A contact PUT with nonempty UTF-8 text records the vCard as a JSON string
+in an additional row, subject to the [request-log cap](../request-log.md#carddav).
+
 ## ETag / CTag derivation
 
 A card's ETag moves whenever that card is written through any protocol.

@@ -47,6 +47,12 @@ A People content or photo edit clears the shared contact's modification
 date. The Person projection and its ETag are based on People-visible
 fields.
 
+## Request log
+
+Single-person reads record one request row. Contact create, update, and
+photo update record parsed JSON bodies in an additional row. See the
+[request-log contract](../request-log.md#people) for the accompanying fields.
+
 ## Field masks
 
 Every Person-emitting route enforces its mask. The response keeps

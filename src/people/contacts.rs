@@ -285,7 +285,6 @@ async fn get_person(
     headers: HeaderMap,
     Path(spec): Path<String>,
     Query(params): Query<GetParams>,
-    crate::connection_id::OptConnId(connection_id): crate::connection_id::OptConnId,
 ) -> Response {
     if spec.contains(':') {
         return error(
@@ -295,12 +294,6 @@ async fn get_person(
         );
     }
     let account_id = bearer_account(&state, &headers);
-    state.shared.request_log.record_with_conn(
-        "people",
-        format!("GET /v1/people/{spec}"),
-        json!({}),
-        connection_id,
-    );
     if let Some(o) = super::maybe_override(&state, "get_contact", {
         let spec = spec.clone();
         move |s| crate::lua::req_set_str(s, "contact_id", &spec)
@@ -1384,13 +1377,13 @@ async fn create_contact(
 ) -> Response {
     let account_id = bearer_account(&state, &headers);
     let parsed = match parse_json_body(body).await {
-        Ok(v) => v,
+        Ok(v) => v.unwrap_or(Value::Null),
         Err(resp) => return resp,
     };
     state.shared.request_log.record_with_conn(
         "people",
         "POST /v1/people:createContact".to_string(),
-        json!({ "body": crate::request_log::body_detail(&parsed) }),
+        crate::request_log::body_detail(&parsed),
         connection_id,
     );
     if let Some(o) = super::maybe_override(&state, "create_contact", |_| Ok(())) {
@@ -1523,16 +1516,15 @@ async fn patch_person(
     let account_id = bearer_account(&state, &headers);
     let id = fixture_contact_id(resource_name).to_string();
     let parsed = match parse_json_body(body).await {
-        Ok(v) => v,
+        Ok(v) => v.unwrap_or(Value::Null),
         Err(resp) => return resp,
     };
+    let mut detail = crate::request_log::body_detail(&parsed);
+    detail["updatePersonFields"] = json!(params.update_person_fields);
     state.shared.request_log.record_with_conn(
         "people",
         format!("PATCH /v1/people/{id}:updateContact"),
-        json!({
-            "updatePersonFields": params.update_person_fields,
-            "body": crate::request_log::body_detail(&parsed),
-        }),
+        detail,
         connection_id,
     );
 
@@ -1683,10 +1675,14 @@ async fn update_contact_photo(
         Ok(v) => v,
         Err(resp) => return resp,
     };
+    let mut detail = parsed
+        .as_ref()
+        .map_or_else(|| json!({}), crate::request_log::body_detail);
+    detail["id"] = json!(id);
     state.shared.request_log.record_with_conn(
         "people",
         format!("PATCH /v1/people/{id}:updateContactPhoto"),
-        json!({ "id": id }),
+        detail,
         connection_id,
     );
     if let Some(o) = super::maybe_override(&state, "update_contact_photo", |s| {
@@ -1694,7 +1690,7 @@ async fn update_contact_photo(
     }) {
         return o;
     }
-    let Some(obj) = parsed.as_object() else {
+    let Some(obj) = parsed.as_ref().and_then(Value::as_object) else {
         return invalid_argument("body must be an UpdateContactPhotoRequest object");
     };
     for key in obj.keys() {
@@ -1908,7 +1904,7 @@ async fn delete_person(
 // Err is an axum `Response` (large); allow rather than box (every `?`
 // caller would otherwise have to unbox).
 #[allow(clippy::result_large_err)]
-async fn parse_json_body(body: axum::body::Body) -> Result<Value, Response> {
+async fn parse_json_body(body: axum::body::Body) -> Result<Option<Value>, Response> {
     let bytes = match axum::body::to_bytes(body, 1_048_576).await {
         Ok(b) => b,
         Err(e) => {
@@ -1920,9 +1916,9 @@ async fn parse_json_body(body: axum::body::Body) -> Result<Value, Response> {
         }
     };
     if bytes.is_empty() {
-        return Ok(Value::Null);
+        return Ok(None);
     }
-    serde_json::from_slice(&bytes).map_err(|e| {
+    serde_json::from_slice(&bytes).map(Some).map_err(|e| {
         error(
             StatusCode::BAD_REQUEST,
             &format!("body is not JSON: {e}"),

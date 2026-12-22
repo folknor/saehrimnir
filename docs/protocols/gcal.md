@@ -159,6 +159,12 @@ any other instance.
 
 A stored fractional second is printed on a timed `dateTime`.
 
+## Request log
+
+Event create and patch add a row with the parsed JSON body. Event delete and
+move add a row with the event id, and move includes the destination. See the
+[request-log contract](../request-log.md#google-calendar) for the row shapes.
+
 ## Lua callbacks
 
 `on("gcal", <command>, fn)` hooks: `calendar_list`, `list_events`

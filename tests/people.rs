@@ -1368,3 +1368,97 @@ async fn directory_permitted_empty_is_200_refused_is_403() {
         assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
     }
 }
+
+#[tokio::test]
+async fn request_log_records_one_read_row_and_flat_write_bodies() {
+    use serde_json::json;
+
+    let fix = fixture::load(Path::new("fixtures/graph-contacts-small.toml")).unwrap();
+    let shared = SharedHandles::for_test(fix);
+    let r = people::router(people::AppState::for_test(shared.clone()));
+    let path = "/v1/people/people%2Fcontact-001";
+    let (status, person) = get(&r, &format!("{path}?personFields=names,metadata")).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = shared.request_log.snapshot();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].command, format!("GET {path}"));
+    assert_eq!(
+        rows[0].detail,
+        json!({"query": "personFields=names,metadata"})
+    );
+
+    let create_body = json!({"names": [{"givenName": "Robin"}]});
+    let update_body = json!({"metadata": person["metadata"], "names": [{"givenName": "Alice"}]});
+    let photo_body = json!({"photoBytes": PNG_B64});
+    let large_photo = json!({"photoBytes": "A".repeat(4096)});
+    let large_contact = json!({"biographies": [{"value": "x".repeat(4096)}]});
+    let large_contact_marker = json!({"truncated": true, "size": large_contact.to_string().len()});
+    let cases = [
+        (
+            "POST",
+            "/v1/people:createContact?personFields=names",
+            create_body.clone(),
+            json!({"body": create_body}),
+        ),
+        (
+            "PATCH",
+            "/v1/people/contact-001:updateContact?updatePersonFields=names",
+            update_body.clone(),
+            json!({"updatePersonFields": "names", "body": update_body}),
+        ),
+        (
+            "POST",
+            "/v1/people:createContact?personFields=names",
+            large_contact.clone(),
+            json!({"body": large_contact_marker}),
+        ),
+        (
+            "PATCH",
+            "/v1/people/contact-001:updateContact?updatePersonFields=biographies",
+            large_contact,
+            json!({"updatePersonFields": "biographies", "body": large_contact_marker}),
+        ),
+        (
+            "PATCH",
+            "/v1/people/contact-001:updateContactPhoto",
+            photo_body.clone(),
+            json!({"id": "contact-001", "body": photo_body}),
+        ),
+        (
+            "PATCH",
+            "/v1/people/contact-001:updateContactPhoto",
+            large_photo.clone(),
+            json!({
+                "id": "contact-001",
+                "body": {"truncated": true, "size": large_photo.to_string().len()}
+            }),
+        ),
+    ];
+    for (method, uri, body, expected) in cases {
+        shared.request_log.clear();
+        send_json(&r, method, uri, &body).await;
+        let (path, query) = uri
+            .split_once('?')
+            .map_or((uri, None), |(p, q)| (p, Some(q)));
+        let rows = shared.request_log.snapshot();
+        assert_eq!(rows.len(), 2, "{method} {uri}");
+        assert_eq!(rows[0].command, format!("{method} {path}"));
+        assert_eq!(rows[1].command, rows[0].command);
+        assert_eq!(rows[0].detail, json!({"query": query}));
+        assert_eq!(rows[1].detail, expected);
+    }
+
+    shared.request_log.clear();
+    let (status, _) = request(
+        &r,
+        "PATCH",
+        "/v1/people/contact-001:updateContactPhoto",
+        Body::empty(),
+        Some("application/json"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let rows = shared.request_log.snapshot();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1].detail, json!({"id": "contact-001"}));
+}

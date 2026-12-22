@@ -1370,3 +1370,52 @@ async fn timed_output_keeps_fractional_seconds() {
     assert_eq!(v["start"]["dateTime"], "2026-03-02T09:00:00.25Z");
     assert_eq!(v["end"]["dateTime"], "2026-03-02T10:00:00Z");
 }
+
+#[tokio::test]
+async fn event_write_request_log_records_bodies_and_bodyless_identifiers() {
+    let fix = fixture::load(Path::new("fixtures/graph-calendar-small.toml")).unwrap();
+    let shared = SharedHandles::for_test(fix);
+    let r = gcal::router(gcal::AppState::for_test(shared.clone()));
+    let create_body = json!({"summary": "Lunch"});
+    let patch_body = json!({"description": "x".repeat(4096)});
+    let size = patch_body.to_string().len();
+    for (method, suffix, body, expected) in [
+        (
+            "POST",
+            "",
+            Some(create_body.clone()),
+            json!({"body": create_body}),
+        ),
+        (
+            "PATCH",
+            "/event-unknown",
+            Some(patch_body),
+            json!({"body": {"truncated": true, "size": size}}),
+        ),
+        (
+            "DELETE",
+            "/event-unknown",
+            None,
+            json!({"id": "event-unknown"}),
+        ),
+        (
+            "POST",
+            "/event-unknown/move?destination=cal-other",
+            None,
+            json!({"id": "event-unknown", "destination": "cal-other"}),
+        ),
+    ] {
+        shared.request_log.clear();
+        let uri = format!("/calendar/v3/calendars/cal-personal/events{suffix}");
+        http(&r, method, &uri, body).await;
+        let (path, query) = uri
+            .split_once('?')
+            .map_or((uri.as_str(), None), |(p, q)| (p, Some(q)));
+        let rows = shared.request_log.snapshot();
+        assert_eq!(rows.len(), 2, "{method} {uri}");
+        assert_eq!(rows[0].command, format!("{method} {path}"));
+        assert_eq!(rows[1].command, rows[0].command);
+        assert_eq!(rows[0].detail, json!({"query": query}));
+        assert_eq!(rows[1].detail, expected);
+    }
+}

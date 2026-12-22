@@ -129,7 +129,7 @@ async fn dispatch(
     }
     match method {
         Method::GET => handle_get(&state, &path).await,
-        Method::PUT => handle_put(&state, &path, &headers, &body).await,
+        Method::PUT => handle_put(&state, &path, &headers, &body, connection_id).await,
         Method::DELETE => handle_delete(&state, &path, &headers).await,
         Method::OPTIONS => handle_options(),
         _ if m == MOVE => handle_move(&state, &uri, &headers).await,
@@ -645,11 +645,25 @@ async fn handle_get(state: &AppState, path: &str) -> Response {
     }
 }
 
-async fn handle_put(state: &AppState, path: &str, headers: &HeaderMap, body: &[u8]) -> Response {
+async fn handle_put(
+    state: &AppState,
+    path: &str,
+    headers: &HeaderMap,
+    body: &[u8],
+    connection_id: Option<u64>,
+) -> Response {
     let body_str = match body_to_str(body) {
         Ok(s) => s,
         Err(r) => return r,
     };
+    if !body_str.is_empty() {
+        state.shared.request_log.record_with_conn(
+            "carddav",
+            format!("PUT {path}"),
+            crate::request_log::body_detail(&json!(body_str)),
+            connection_id,
+        );
+    }
     let if_none_match = headers
         .get("if-none-match")
         .and_then(|v| v.to_str().ok())
