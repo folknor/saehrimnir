@@ -11,7 +11,8 @@ session JSON directly. Use its `apiUrl` for method calls.
   and [submissions](#submissions).
 - For other data, see [JMAP calendars](jmap-calendar.md),
   [JMAP contacts](jmap-contacts.md) and [account owners](#principals).
-- For harnesses, see [failures and logging](#failures-and-logging) and
+- For harnesses, see [failures and logging](#failures-and-logging),
+  [server quirks](#server-quirks) and
   [advertised limits](#advertised-limits).
 
 ## First request
@@ -167,6 +168,45 @@ strings). Return nil to continue normally. Returning
 with an error using those values as `type` and `description`. A
 callback failure gives `serverFail` too.
 
+## Server quirks
+
+The method descriptions give the defaults. To simulate a server that
+accepts a write but loses part of it, or returns unexpected keyword
+spelling, enable individual [fixture switches](../fixture-format.md#server-quirks)
+under `[quirks.jmap]` in TOML or `quirks({ jmap = { ... } })` in Lua.
+All default to false.
+
+For example, use a fixture email with `keywords = ["Work"]` and enable
+both switches below. Patch it with `{"keywords/work":true}`, then read
+it back with `Email/get`. Expect both `Work` and `work`. Removing `work`
+still leaves `Work`. With both switches off, the first read shows only
+`work` and the removal clears it.
+
+```toml
+[quirks.jmap]
+stored_keyword_spelling = true
+case_sensitive_keyword_patches = true
+```
+
+| Switch | Effect when true |
+|---|---|
+| `stored_keyword_spelling` | Return keywords as stored and keep distinct case variants in full maps on create, import and replacement. |
+| `case_sensitive_keyword_patches` | Match decoded keyword member paths exactly. Differently cased paths can target separate entries in one patch. |
+| `ignore_share_with` | Accept and discard `shareWith` on mailbox create or update, including member and right paths on update. Other valid edits apply. Even a sharing-only update appears in `Mailbox/changes`. `Mailbox/get` still omits sharing and IMAP ACLs stay unchanged. |
+| `default_malformed_mailbox_fields` | On mailbox create only, use defaults for a non-string role, non-boolean subscription or non-integer order. Unknown role strings and integer range checks still apply. |
+| `ignore_extra_mailbox_properties` | Drop unknown and server-set properties on mailbox create. `shareWith` has its own switch. |
+| `out_of_range_sort_order` | Store any signed 64-bit integer on mailbox create or update. The [fixture switch](../fixture-format.md#server-quirks) controls initial and scripted orders separately. |
+| `ignore_extra_import_properties` | Drop unsupported properties of each `Email/import` item. For example, a supplied `subject` disappears and the uploaded message supplies the subject. |
+| `ignore_non_map_keywords` | Treat a non-object `keywords`, including null, as absent on email create or import. Map members and updates still require valid values. |
+| `ignore_malformed_set_buckets` | Treat a non-object `create` or `update` as absent on `Email/set`, `Mailbox/set`, `CalendarEvent/set` and `ContactCard/set`. Valid sibling operations, including destroys, run. `Identity/set` and `EmailSubmission/set` stay strict. |
+| `empty_invalid_import` | Treat a missing, null or non-object `emails` as an empty `Email/import`. Both result maps are null and the state stays unchanged. |
+
+Keyword handling also applies to [submission success actions](#submission-success-actions).
+Queries and unread counts always compare keywords case-insensitively.
+These switches leave IMAP deletion protection, mailbox id matching,
+patch pointer validation, `ifInState`, destroy validation and fixture
+steps unchanged.
+
 ## Reading mail
 
 `Email/get` and `Mailbox/get` return `accountId`, `state`, `list` and
@@ -194,6 +234,13 @@ can be null. Address lists contain `{name, email}` objects and message
 id lists contain bare ids without angle brackets. Empty lists for these
 address and message id fields normally read as null. `sender` comes
 from the Sender header.
+
+By default, `keywords` contains one ASCII lowercase key per keyword
+([RFC 8621 section 4.1.1](https://www.rfc-editor.org/rfc/rfc8621.html#section-4.1.1)).
+For example, `$Seen`, `Work` and `work` read as `{"$seen":true,"work":true}`.
+Reading leaves fixture spellings and Graph categories intact. Mailbox
+ids keep their case. See [server quirks](#server-quirks) to exercise
+a client against mixed-case responses.
 
 ### Headers
 
@@ -723,6 +770,12 @@ Any other member value, including null, gives `invalidProperties`.
 Omit `keywords` on create or import for an empty set. Sending null
 instead of an object gives `invalidProperties`. Individual member
 paths accept either null or false to remove a member.
+
+Full keyword maps collapse ASCII case variants after dropping false
+members. A replacement keeps the first existing spelling for a retained
+keyword, so echoing the lowercase map preserves a mixed-case category.
+For a new keyword, the first true key in sorted key order supplies the
+stored spelling. Scripted replacements retain the authored spellings.
 
 ### `mailboxIds` can never end up empty
 

@@ -59,19 +59,20 @@
 //!   "IMAP `\Deleted` is invisible to JMAP".
 //! - `Email/set`, `Email/import` and `Mailbox/set` mutate the shared
 //!   fixture. Updates run `parse_patch` (RFC 6901 unescaping): a
-//!   malformed patch is `invalidPatch`, a well-formed one naming an
+//!   malformed patch is `invalidPatch`. By default a patch naming an
 //!   unknown or immutable property or carrying a wrongly typed value is
 //!   `invalidProperties` (RFC 8620 §5.3). Any create, update or import
 //!   that would leave an email in no mailbox is a per-item
 //!   `invalidProperties` (no All Mail exists in JMAP; the Gmail listener
 //!   answers the same shape with an archive). Create stores or refuses
-//!   every property it names, never dropping one (`sentAt`, `inReplyTo`,
+//!   every property it names by default (`sentAt`, `inReplyTo`,
 //!   `references`, `sender` and `header:*` included; the last two are
 //!   kept as `Email::extra_headers`). A server-created message joins the
 //!   thread its `inReplyTo` / `references` name when the subjects match
 //!   (`Fixture::reply_thread`); authored mail keeps its `thread_id`.
-//!   `Mailbox/set` refuses sharing writes. The IMAP ACLs do not
-//!   provide a JMAP `shareWith` representation.
+//!   `Mailbox/set` normally refuses sharing writes. The IMAP ACLs do not
+//!   provide a JMAP `shareWith` representation. See `Quirks` and the
+//!   protocol guide for opt-in exceptions to write validation.
 //!   `Email/import` projects bytes stashed by `Blob/upload`
 //!   (`Fixture::uploaded_blobs`) into an `Email` that keeps the raw
 //!   octets, which is the raw-send path before `EmailSubmission/set`.
@@ -93,7 +94,18 @@ use crate::shared::FixtureHandle;
 /// Fixture opt-ins under `[quirks.jmap]`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Quirks {}
+pub struct Quirks {
+    pub stored_keyword_spelling: bool,
+    pub case_sensitive_keyword_patches: bool,
+    pub ignore_share_with: bool,
+    pub default_malformed_mailbox_fields: bool,
+    pub ignore_extra_mailbox_properties: bool,
+    pub out_of_range_sort_order: bool,
+    pub ignore_extra_import_properties: bool,
+    pub ignore_non_map_keywords: bool,
+    pub ignore_malformed_set_buckets: bool,
+    pub empty_invalid_import: bool,
+}
 
 pub(crate) const STALWART_CAPABILITY: &str = "urn:stalwart:jmap";
 
@@ -1248,7 +1260,14 @@ fn email_get(fixture: &Fixture, args: &Value) -> Result<Value, Value> {
         .unwrap_or(false);
     let serialize = |e: &Email| {
         let block = crate::imap::assembled_rfc822_headers(e);
-        let mut v = serialize_email(e, &block, fetch_text, fetch_html, fetch_all);
+        let mut v = serialize_email(
+            e,
+            &block,
+            fetch_text,
+            fetch_html,
+            fetch_all,
+            fixture.quirks.jmap,
+        );
         if let Value::Object(obj) = &mut v {
             crate::jmap_headers::project(&block, &headers, obj);
             if requested("headers") {
@@ -1329,6 +1348,7 @@ fn serialize_email(
     fetch_text: bool,
     fetch_html: bool,
     fetch_all: bool,
+    quirks: Quirks,
 ) -> Value {
     let mut obj = Map::new();
     obj.insert("id".to_string(), Value::String(e.id.clone()));
@@ -1349,8 +1369,18 @@ fn serialize_email(
         Value::String(format!("{:.0}", e.sent_at)),
     );
 
-    obj.insert("mailboxIds".to_string(), bool_map(&e.mailbox_ids));
-    obj.insert("keywords".to_string(), bool_map(&e.keywords));
+    obj.insert(
+        "mailboxIds".to_string(),
+        bool_map(e.mailbox_ids.iter().cloned()),
+    );
+    // RFC 8621 section 4.1.1. Fold only the projection so other
+    // protocols can still use the original category and label names.
+    let keywords = if quirks.stored_keyword_spelling {
+        bool_map(e.keywords.iter().cloned())
+    } else {
+        bool_map(e.keywords.iter().map(|key| key.to_ascii_lowercase()))
+    };
+    obj.insert("keywords".to_string(), keywords);
 
     obj.insert("messageId".to_string(), message_ids_or_null(&e.message_id));
     obj.insert("inReplyTo".to_string(), message_ids_or_null(&e.in_reply_to));
@@ -1664,10 +1694,10 @@ fn body_part_leaf(part_id: &str, blob_id: &str, mime: &str, size: i64) -> Value 
     })
 }
 
-fn bool_map(ids: &[String]) -> Value {
+fn bool_map(ids: impl Iterator<Item = String>) -> Value {
     let mut m = Map::new();
     for id in ids {
-        m.insert(id.clone(), Value::Bool(true));
+        m.insert(id, Value::Bool(true));
     }
     Value::Object(m)
 }
@@ -1861,7 +1891,7 @@ fn serialize_thread(fixture: &Fixture, account_id: &str, thread_id: &str) -> Val
 // it arrives as a full replace (`mailboxIds: {}` / all-`false`) or as
 // the per-key form dropping the last membership. RFC 8621 has no All
 // Mail, so that is not a representable state; see
-// `apply_email_patch` for the rule and for why the Gmail listener
+// `patch_email` for the rule and for why the Gmail listener
 // answers the same shape with an archive instead.
 //
 // Create / destroy are full-replace and ID-removal respectively;
@@ -1877,7 +1907,11 @@ fn email_set(
         creates,
         updates,
         destroys,
-    } = set_arguments(args, fixture.state_for(&account_id))?;
+    } = set_arguments(
+        args,
+        fixture.state_for(&account_id),
+        fixture.quirks.jmap.ignore_malformed_set_buckets,
+    )?;
 
     let mut created_out = Map::new();
     let mut not_created = Map::new();
@@ -1940,13 +1974,9 @@ fn email_set(
                 not_updated.insert(raw_id.clone(), set_error("notFound", "no such email"));
                 continue;
             };
-            if patch_sets_deleted_keyword(patch) {
-                not_updated.insert(id, deleted_keyword_refusal());
-                continue;
-            }
             let old_mailboxes = fix.emails[idx].mailbox_ids.clone();
             let mut clone = fix.emails[idx].clone();
-            match apply_email_patch(fix, scope, &mut clone, patch) {
+            match apply_client_email_patch(fix, scope, &mut clone, patch) {
                 Ok(()) => {
                     let new_mailboxes = clone.mailbox_ids.clone();
                     fix.emails[idx] = clone;
@@ -2070,7 +2100,7 @@ fn build_email_from_create(
     }
     let body = projected.as_ref().unwrap_or(body);
     let mailbox_ids = create_mailbox_ids(fix, scope, body)?;
-    let keywords = create_keywords(body)?;
+    let keywords = create_keywords(body, fix.quirks.jmap)?;
     // Determinism: a create-into-empty-fixture must produce the
     // same timestamp every run. The fixture has no clock; we anchor
     // to a fixed epoch so byte-stable transcripts hold even when
@@ -2216,10 +2246,26 @@ pub(crate) struct SetArguments<'a> {
     pub destroys: Vec<String>,
 }
 
-pub(crate) fn set_arguments<'a>(args: &'a Value, state: &str) -> Result<SetArguments<'a>, Value> {
+static EMPTY_MAP: std::sync::LazyLock<Map<String, Value>> = std::sync::LazyLock::new(Map::new);
+
+pub(crate) fn set_arguments<'a>(
+    args: &'a Value,
+    state: &str,
+    ignore_malformed_buckets: bool,
+) -> Result<SetArguments<'a>, Value> {
+    let bucket = |key: &str| {
+        if ignore_malformed_buckets {
+            Ok(args
+                .get(key)
+                .and_then(Value::as_object)
+                .unwrap_or(&EMPTY_MAP))
+        } else {
+            object_argument(args, key)
+        }
+    };
     let operations = SetArguments {
-        creates: object_argument(args, "create")?,
-        updates: object_argument(args, "update")?,
+        creates: bucket("create")?,
+        updates: bucket("update")?,
         destroys: parse_destroy_ids(args, "destroy")?,
     };
     check_if_in_state(args, state)?;
@@ -2230,9 +2276,8 @@ pub(crate) fn object_argument<'a>(
     args: &'a Value,
     key: &str,
 ) -> Result<&'a Map<String, Value>, Value> {
-    static EMPTY: std::sync::LazyLock<Map<String, Value>> = std::sync::LazyLock::new(Map::new);
     match args.get(key) {
-        None | Some(Value::Null) => Ok(&EMPTY),
+        None | Some(Value::Null) => Ok(&EMPTY_MAP),
         Some(Value::Object(map)) => Ok(map),
         Some(_) => Err(json!({
             "type": "invalidArguments",
@@ -2395,14 +2440,43 @@ fn create_mailbox_ids(
     Ok(mailbox_ids)
 }
 
-fn create_keywords(body: &Map<String, Value>) -> Result<Vec<String>, Value> {
+// A full client map represents a set. Keep the first true spelling in
+// map order, preferring an existing spelling on replacement so a get/set
+// round trip does not rename a Graph category or create a new Gmail label.
+fn keyword_set(
+    map: &Map<String, Value>,
+    existing: &[String],
+    quirks: Quirks,
+) -> Result<Vec<String>, Value> {
+    let mut keys = strict_bool_set(map, "keywords")?;
+    if !quirks.stored_keyword_spelling {
+        let mut spellings = HashMap::new();
+        for key in existing {
+            spellings.entry(key.to_ascii_lowercase()).or_insert(key);
+        }
+        let mut seen = HashSet::new();
+        keys.retain_mut(|key| {
+            let folded = key.to_ascii_lowercase();
+            if let Some(original) = spellings.get(&folded) {
+                key.clone_from(original);
+            }
+            seen.insert(folded)
+        });
+    }
+    Ok(keys)
+}
+
+fn create_keywords(body: &Map<String, Value>, quirks: Quirks) -> Result<Vec<String>, Value> {
     let Some(value) = body.get("keywords") else {
         return Ok(Vec::new());
     };
-    let map = value
-        .as_object()
-        .ok_or_else(|| invalid_property("keywords", "keywords must be an object"))?;
-    let keywords = strict_bool_set(map, "keywords")?;
+    let Some(map) = value.as_object() else {
+        if quirks.ignore_non_map_keywords {
+            return Ok(Vec::new());
+        }
+        return Err(invalid_property("keywords", "keywords must be an object"));
+    };
+    let keywords = keyword_set(map, &[], quirks)?;
     if keywords.iter().any(|k| is_imap_deleted_keyword(k)) {
         return Err(deleted_keyword_refusal());
     }
@@ -2447,7 +2521,7 @@ pub(crate) fn is_imap_deleted_keyword(keyword: &str) -> bool {
     keyword.eq_ignore_ascii_case(crate::fixture::IMAP_DELETED_KEYWORD)
 }
 
-pub(crate) fn deleted_keyword_refusal() -> Value {
+fn deleted_keyword_refusal() -> Value {
     invalid_property(
         "keywords",
         "$deleted is IMAP \\Deleted here, which JMAP does not expose (RFC 8621 section 4.1.1)",
@@ -2456,7 +2530,7 @@ pub(crate) fn deleted_keyword_refusal() -> Value {
 
 /// Whether an `Email/set` update patch sets the `\Deleted` keyword,
 /// through the whole `keywords` map or a `keywords/<name>` path.
-pub(crate) fn patch_sets_deleted_keyword(patch: &Value) -> bool {
+fn patch_sets_deleted_keyword(patch: &Value) -> bool {
     let Some(patch) = patch.as_object() else {
         return false;
     };
@@ -3049,6 +3123,35 @@ fn remember_missing_blob(not_found: &mut Vec<String>, id: &str) {
     }
 }
 
+/// Direct updates and submission success actions share the deletion
+/// guard and keyword rules.
+pub(crate) fn apply_client_email_patch(
+    fix: &Fixture,
+    scope: SetScope<'_>,
+    email: &mut Email,
+    patch: &Value,
+) -> Result<(), Value> {
+    if patch_sets_deleted_keyword(patch) {
+        return Err(deleted_keyword_refusal());
+    }
+    patch_email(fix, scope, email, patch, fix.quirks.jmap)
+}
+
+/// Scripted replacements keep every authored spelling and may set IMAP
+/// deletion. Client settings never affect a fixture step.
+pub(crate) fn apply_email_patch(
+    fix: &Fixture,
+    scope: SetScope<'_>,
+    email: &mut Email,
+    patch: &Value,
+) -> Result<(), Value> {
+    let script = Quirks {
+        stored_keyword_spelling: true,
+        ..Quirks::default()
+    };
+    patch_email(fix, scope, email, patch, script)
+}
+
 /// Apply an `Email/set` update patch to `email`.
 ///
 /// Every JMAP-shaped email mutation funnels through here - `Email/set`'s
@@ -3068,11 +3171,12 @@ fn remember_missing_blob(not_found: &mut Vec<String>, id: &str) {
 /// membership the email does not hold is a no-op. The change-script
 /// caller passes a scope of the email's own account and an empty
 /// creation map.
-pub(crate) fn apply_email_patch(
+fn patch_email(
     fix: &Fixture,
     scope: SetScope<'_>,
     email: &mut Email,
     patch: &Value,
+    quirks: Quirks,
 ) -> Result<(), Value> {
     let entries = parse_patch(patch)?;
     // Pointer validity (`invalidPatch`) is judged for the whole patch
@@ -3098,6 +3202,7 @@ pub(crate) fn apply_email_patch(
             )));
         }
         if head == "keywords"
+            && !quirks.case_sensitive_keyword_patches
             && let Some(name) = e.path.get(1)
             && !keyword_paths.insert(name.to_ascii_lowercase())
         {
@@ -3139,7 +3244,7 @@ pub(crate) fn apply_email_patch(
                 let map = value
                     .as_object()
                     .ok_or_else(|| invalid_property("keywords", "keywords must be an object"))?;
-                email.keywords = strict_bool_set(map, "keywords")?;
+                email.keywords = keyword_set(map, &email.keywords, quirks)?;
             }
             ("mailboxIds", None) => {
                 let map = value.as_object().ok_or_else(|| {
@@ -3155,20 +3260,24 @@ pub(crate) fn apply_email_patch(
                 }
                 email.mailbox_ids = members;
             }
-            ("keywords", Some(name)) => {
-                let name = name.as_str();
-                match patch_set_member(value) {
-                    Some(present) => {
-                        crate::fixture::set_system_keyword(&mut email.keywords, name, present);
-                    }
-                    None => {
-                        return Err(invalid_property(
-                            path,
-                            &format!("{path} expects true, false, or null"),
-                        ));
+            ("keywords", Some(name)) => match patch_set_member(value) {
+                Some(present) if quirks.case_sensitive_keyword_patches => {
+                    if !present {
+                        email.keywords.retain(|key| key != name);
+                    } else if !email.keywords.contains(name) {
+                        email.keywords.push(name.clone());
                     }
                 }
-            }
+                Some(present) => {
+                    crate::fixture::set_system_keyword(&mut email.keywords, name, present);
+                }
+                None => {
+                    return Err(invalid_property(
+                        path,
+                        &format!("{path} expects true, false, or null"),
+                    ));
+                }
+            },
             ("mailboxIds", Some(id)) => {
                 touches_mailboxes = true;
                 match patch_set_member(value) {
@@ -3285,9 +3394,15 @@ fn email_import(
     created: &mut CreatedIds,
 ) -> Result<Value, Value> {
     let account_id = require_account(fixture, args)?.to_string();
-    let emails = args.get("emails").and_then(Value::as_object).ok_or_else(
-        || json!({"type": "invalidArguments", "description": "emails must be an object"}),
-    )?;
+    let emails = match args.get("emails").and_then(Value::as_object) {
+        Some(map) => map,
+        None if fixture.quirks.jmap.empty_invalid_import => &*EMPTY_MAP,
+        None => {
+            return Err(
+                json!({"type": "invalidArguments", "description": "emails must be an object"}),
+            );
+        }
+    };
     check_if_in_state(args, fixture.state_for(&account_id))?;
 
     let mut created_out = Map::new();
@@ -3358,7 +3473,7 @@ fn build_email_from_import(
         .map(String::as_str)
         .filter(|key| !matches!(*key, "blobId" | "mailboxIds" | "keywords" | "receivedAt"))
         .collect();
-    if !unsupported.is_empty() {
+    if !fix.quirks.jmap.ignore_extra_import_properties && !unsupported.is_empty() {
         return Err(set_error_with_properties(
             "invalidProperties",
             "unsupported Email/import properties",
@@ -3377,7 +3492,7 @@ fn build_email_from_import(
     // an Email, so it lands under the same §4.1.1 invariant): the
     // import must name at least one mailbox of the request's account.
     let mailbox_ids = create_mailbox_ids(fix, scope, body)?;
-    let keywords = create_keywords(body)?;
+    let keywords = create_keywords(body, fix.quirks.jmap)?;
     let account_id = scope.account_id.to_string();
     let received_at = match body.get("receivedAt") {
         None | Some(Value::Null) => fix.delivery_anchor(),
@@ -3417,7 +3532,11 @@ fn mailbox_set(
         creates,
         updates,
         destroys,
-    } = set_arguments(args, fixture.state_for(&account_id))?;
+    } = set_arguments(
+        args,
+        fixture.state_for(&account_id),
+        fixture.quirks.jmap.ignore_malformed_set_buckets,
+    )?;
 
     let saved_mailboxes = fixture.mailboxes.clone();
     let saved_seq = fixture.synthetic_mailbox_seq;
@@ -3585,7 +3704,7 @@ fn apply_mailbox_set(
             .iter()
             .find(|(_, i, _)| *i == idx)
             .map_or_else(|| fix.mailboxes[idx].clone(), |(_, _, m)| m.clone());
-        let result = apply_mailbox_patch(fix, scope, &mut clone, patch, false).and_then(|()| {
+        let result = patch_mailbox(fix, scope, &mut clone, patch, fix.quirks.jmap).and_then(|()| {
             if sequential {
                 let mut candidate = fix.mailboxes.clone();
                 candidate[idx] = clone.clone();
@@ -3739,10 +3858,10 @@ fn mailbox_cycle_error() -> Value {
 
 const MAILBOX_WRITABLE: &[&str] = &["name", "parentId", "sortOrder", "isSubscribed", "role"];
 
-fn mailbox_sort_order(value: &Value) -> Result<i64, Value> {
+fn mailbox_sort_order(value: &Value, allow_out_of_range: bool) -> Result<i64, Value> {
     value
         .as_i64()
-        .filter(|n| (0..=crate::jmap_query::MAX_JMAP_INT).contains(n))
+        .filter(|n| allow_out_of_range || (0..=crate::jmap_query::MAX_JMAP_INT).contains(n))
         .ok_or_else(|| invalid_property("sortOrder", "sortOrder must be a JMAP UnsignedInt"))
 }
 
@@ -3771,10 +3890,14 @@ fn build_mailbox_from_create(
     let body = body
         .as_object()
         .ok_or_else(|| set_error("invalidProperties", "create body must be an object"))?;
+    let quirks = fix.quirks.jmap;
     let unsupported: Vec<_> = body
         .keys()
         .map(String::as_str)
-        .filter(|key| !MAILBOX_WRITABLE.contains(key))
+        .filter(|key| match *key {
+            "shareWith" => !quirks.ignore_share_with,
+            _ => !quirks.ignore_extra_mailbox_properties && !MAILBOX_WRITABLE.contains(key),
+        })
         .collect();
     if !unsupported.is_empty() {
         return Err(set_error_with_properties(
@@ -3801,11 +3924,18 @@ fn build_mailbox_from_create(
             ));
         }
     };
-    let sort_order = body.get("sortOrder").map(mailbox_sort_order).transpose()?;
-    let is_subscribed = body
-        .get("isSubscribed")
-        .map_or(Ok(true), mailbox_subscription)?;
-    let role = body.get("role").map_or(Ok(None), mailbox_role)?;
+    // Default only wrong types. Unknown role strings and out-of-range
+    // integers still go through the same validation as on update.
+    let optional = |key: &str, valid_type: fn(&Value) -> bool| {
+        body.get(key)
+            .filter(|v| !quirks.default_malformed_mailbox_fields || valid_type(v))
+    };
+    let sort_order = optional("sortOrder", |v| v.is_i64() || v.is_u64())
+        .map(|value| mailbox_sort_order(value, quirks.out_of_range_sort_order))
+        .transpose()?;
+    let is_subscribed =
+        optional("isSubscribed", Value::is_boolean).map_or(Ok(true), mailbox_subscription)?;
+    let role = optional("role", Value::is_string).map_or(Ok(None), mailbox_role)?;
     let id = fix.mint_mailbox_id();
     Ok(Mailbox {
         id,
@@ -3833,6 +3963,21 @@ pub(crate) fn apply_mailbox_patch(
     patch: &Value,
     allow_out_of_range_sort_order: bool,
 ) -> Result<(), Value> {
+    // A script uses the fixture's order setting, independent of JMAP.
+    let script = Quirks {
+        out_of_range_sort_order: allow_out_of_range_sort_order,
+        ..Quirks::default()
+    };
+    patch_mailbox(fix, scope, mailbox, patch, script)
+}
+
+fn patch_mailbox(
+    fix: &Fixture,
+    scope: SetScope<'_>,
+    mailbox: &mut Mailbox,
+    patch: &Value,
+    quirks: Quirks,
+) -> Result<(), Value> {
     let entries = parse_patch(patch)?;
     // Pointer-validity pass first (`invalidPatch`), then the record
     // pass (`invalidProperties`), so the error type never depends on the
@@ -3840,8 +3985,8 @@ pub(crate) fn apply_mailbox_patch(
     let mut unknown: Vec<&str> = Vec::new();
     for e in &entries {
         let head = e.path[0].as_str();
-        // Sharing paths have a valid container shape, but the mock
-        // has no share list. Refuse the requested property by path.
+        // Sharing paths are valid down to individual rights. Even a
+        // server that discards them must reject deeper pointers.
         let sharing_path = head == "shareWith" && e.path.len() <= 3;
         if e.path.len() > 1 && !sharing_path {
             return Err(invalid_patch(&format!(
@@ -3849,7 +3994,7 @@ pub(crate) fn apply_mailbox_patch(
                 e.raw
             )));
         }
-        if !MAILBOX_WRITABLE.contains(&head) {
+        if !(MAILBOX_WRITABLE.contains(&head) || sharing_path && quirks.ignore_share_with) {
             unknown.push(e.raw);
         }
     }
@@ -3892,10 +4037,11 @@ pub(crate) fn apply_mailbox_patch(
                 }
             }
             "sortOrder" if value.is_null() => mailbox.sort_order = None,
-            "sortOrder" if allow_out_of_range_sort_order && value.is_i64() => {
-                mailbox.sort_order = value.as_i64();
+            "sortOrder" => {
+                mailbox.sort_order =
+                    Some(mailbox_sort_order(value, quirks.out_of_range_sort_order)?);
             }
-            "sortOrder" => mailbox.sort_order = Some(mailbox_sort_order(value)?),
+            "shareWith" if quirks.ignore_share_with => {}
             "isSubscribed" => mailbox.is_subscribed = mailbox_subscription(value)?,
             "role" => mailbox.role = mailbox_role(value)?,
             // RFC 8620 §5.3 `invalidProperties`: a patch that names a
@@ -4474,13 +4620,36 @@ mod tests {
     }
 
     #[test]
+    fn script_patches_are_independent_of_jmap_quirks() {
+        let mut fixture = fix();
+        fixture.quirks.jmap.case_sensitive_keyword_patches = true;
+        fixture.quirks.jmap.out_of_range_sort_order = true;
+        let created = CreatedIds::default();
+        let scope = SetScope::new("acct", &created);
+        let mut email = fixture.emails[0].clone();
+        let replacement = json!({"keywords":{"Red":true,"red":true,"$Deleted":true}});
+        apply_email_patch(&fixture, scope, &mut email, &replacement).unwrap();
+        assert_eq!(email.keywords, ["$Deleted", "Red", "red"]);
+        assert!(!email.jmap_visible());
+        apply_email_patch(&fixture, scope, &mut email, &json!({"keywords/RED":null})).unwrap();
+        assert_eq!(email.keywords, ["$Deleted"]);
+
+        let mut mailbox = fixture.mailboxes[0].clone();
+        let order = json!({"sortOrder":-1});
+        assert!(apply_mailbox_patch(&fixture, scope, &mut mailbox, &order, false).is_err());
+        fixture.quirks.jmap.out_of_range_sort_order = false;
+        apply_mailbox_patch(&fixture, scope, &mut mailbox, &order, true).unwrap();
+        assert_eq!(mailbox.sort_order, Some(-1));
+    }
+
+    #[test]
     fn keyword_member_patch_matches_ascii_case_variants() {
         let fixture = fix();
         let mut email = fixture.emails[0].clone();
         email.keywords = vec!["$Seen".into(), "Work/Urgent".into()];
         let created = CreatedIds::default();
         let scope = SetScope::new("acct", &created);
-        apply_email_patch(
+        apply_client_email_patch(
             &fixture,
             scope,
             &mut email,
@@ -4488,7 +4657,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(email.keywords, ["$Seen"]);
-        let err = apply_email_patch(
+        let err = apply_client_email_patch(
             &fixture,
             scope,
             &mut email,
@@ -4496,7 +4665,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err["type"], "invalidPatch");
-        apply_email_patch(
+        apply_client_email_patch(
             &fixture,
             scope,
             &mut email,

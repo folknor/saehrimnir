@@ -79,7 +79,10 @@ request account. For example, this call adds a card to the sample book.
 
 Guard a write with a string `ifInState` to get `stateMismatch` if the
 account has changed. A wrong type for any [set argument](jmap.md#set-arguments)
-gives `invalidArguments` before any card changes.
+gives `invalidArguments` before any card changes. With the
+[`ignore_malformed_set_buckets` quirk](jmap.md#server-quirks), the server
+skips a mistyped `create` or `update` and processes the remaining
+operations. State guards and destroy lists still require valid types.
 
 Updates affect the properties named in the patch. A supplied `null`
 removes that property.

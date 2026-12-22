@@ -150,7 +150,10 @@ Create, update and destroy events in the request account. Changes
 also appear in Graph and CalDAV. Guard a write with a string `ifInState`
 to get `stateMismatch` if the account has changed. A wrong type for any
 [set argument](jmap.md#set-arguments) gives `invalidArguments` before
-any event changes.
+any event changes. With the
+[`ignore_malformed_set_buckets` quirk](jmap.md#server-quirks), the server
+skips a mistyped `create` or `update` and processes the remaining
+operations. State guards and destroy lists still require valid types.
 
 Create requires `calendarIds` and `start`. The title defaults to an
 empty string. Duration defaults to one hour (`PT1H`) for timed events

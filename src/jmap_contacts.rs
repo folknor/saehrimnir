@@ -576,7 +576,11 @@ pub(crate) fn contact_card_set(
         creates,
         updates,
         destroys,
-    } = crate::jmap::set_arguments(args, fixture.state_for(&account_id))?;
+    } = crate::jmap::set_arguments(
+        args,
+        fixture.state_for(&account_id),
+        fixture.quirks.jmap.ignore_malformed_set_buckets,
+    )?;
 
     let mut created_out = Map::new();
     let mut not_created = Map::new();

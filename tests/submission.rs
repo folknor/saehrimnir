@@ -1291,3 +1291,54 @@ async fn identity_id_resolves_creation_ids_then_the_account() {
     let row = &submission_get(&app, json!([id])).await["list"][0];
     assert_eq!(row["identityId"], "identity-alias");
 }
+
+#[tokio::test]
+async fn implicit_email_set_obeys_keyword_quirks_and_protects_deletion() {
+    for enabled in [false, true] {
+        let mut fix = fixture::load(std::path::Path::new("fixtures/send-small.toml")).unwrap();
+        fix.quirks.jmap.stored_keyword_spelling = enabled;
+        fix.quirks.jmap.case_sensitive_keyword_patches = enabled;
+        let app = routes::router(routes::AppState::for_test(SharedHandles::for_test(fix)));
+        for patch in [
+            json!({"keywords": {"Red":true, "red":true}}),
+            json!({"keywords/RED":null}),
+            json!({"keywords/$DELETED":true}),
+        ] {
+            let res = call(
+                &app,
+                "EmailSubmission/set",
+                json!({
+                    "accountId": "account-1",
+                    "create": {"s": {"emailId":"draft-001", "identityId":IDENTITY}},
+                    "onSuccessUpdateEmail": {"#s": patch}
+                }),
+            )
+            .await;
+            assert_eq!(res[1][0], "Email/set", "{res}");
+            let result = &res[1][1];
+            if patch.get("keywords/$DELETED").is_some() {
+                assert_eq!(
+                    result["notUpdated"]["draft-001"]["properties"],
+                    json!(["keywords"])
+                );
+                assert_eq!(result["oldState"], result["newState"]);
+            } else {
+                assert_eq!(result["updated"], json!({"draft-001":null}));
+            }
+            let got = call(
+                &app,
+                "Email/get",
+                json!({"accountId":"account-1","ids":["draft-001"]}),
+            )
+            .await;
+            let expected = if enabled {
+                json!({"Red":true,"red":true})
+            } else if patch.get("keywords").is_some() {
+                json!({"red":true})
+            } else {
+                json!({})
+            };
+            assert_eq!(got[0][1]["list"][0]["keywords"], expected);
+        }
+    }
+}

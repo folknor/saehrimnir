@@ -201,7 +201,7 @@ pub fn identity_set(fixture: &mut Fixture, args: &Value) -> Result<Value, Value>
         creates,
         updates,
         destroys,
-    } = crate::jmap::set_arguments(args, fixture.state_for(&account_id))?;
+    } = crate::jmap::set_arguments(args, fixture.state_for(&account_id), false)?;
 
     let mut not_created = Map::new();
     for client_id in creates.keys() {

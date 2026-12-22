@@ -54,8 +54,8 @@ use serde_json::{Map, Value, json};
 use crate::addr_spec::{AddrSpec, same_mailbox};
 use crate::fixture::{Email, Fixture, MutationDiff};
 use crate::jmap::{
-    apply_email_patch, deleted_keyword_refusal, invalid_property, parse_destroy_ids,
-    patch_sets_deleted_keyword, require_account, set_error, set_response,
+    apply_client_email_patch, invalid_property, parse_destroy_ids, require_account, set_error,
+    set_response,
 };
 use crate::jmap_filter::Filter;
 use crate::jmap_scope::{CreatedIds, SetScope};
@@ -426,7 +426,7 @@ pub fn email_submission_set(
         creates,
         updates,
         destroys,
-    } = crate::jmap::set_arguments(args, &old_state)?;
+    } = crate::jmap::set_arguments(args, &old_state, false)?;
 
     // Phase 1: judge everything against the unchanged fixture.
     let mut not_created = Map::new();
@@ -1041,10 +1041,7 @@ fn implicit_email_set(
             let old_mailboxes = fix.emails[idx].mailbox_ids.clone();
             let mut clone = fix.emails[idx].clone();
             let outcome = patches.iter().try_for_each(|(key, patch)| {
-                if patch_sets_deleted_keyword(patch) {
-                    return Err(deleted_keyword_refusal());
-                }
-                apply_email_patch(fix, SetScope::new(account_id, created), &mut clone, patch)
+                apply_client_email_patch(fix, SetScope::new(account_id, created), &mut clone, patch)
                     .inspect_err(|err| {
                         eprintln!(
                             "saehrimnir: EmailSubmission/set onSuccessUpdateEmail \
