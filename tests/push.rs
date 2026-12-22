@@ -2,7 +2,8 @@
 #![allow(clippy::cast_possible_truncation)]
 
 //! Integration tests for the provider push surfaces (JMAP WebSocket
-//! `StateChange`, Gmail Cloud Pub/Sub, Graph webhooks).
+//! `StateChange`, Gmail Cloud Pub/Sub, Graph webhooks) and IMAP
+//! selected-mailbox updates during IDLE and at command boundaries.
 //!
 //! Each test wires one `SharedHandles` into all three protocol routers
 //! (so the subscribe endpoint on one listener and the state-mutation
@@ -980,45 +981,298 @@ async fn imap_idle_under_qresync_reports_vanished_flags_and_pre_idle_arrivals() 
     let _ = task.await;
 }
 
-/// A `.SILENT` STORE reports no FLAGS, so it must not count as telling
-/// the session a message's flags: an external change to the same message
-/// before it still reaches the next IDLE.
-#[tokio::test]
-async fn imap_silent_store_does_not_hide_an_external_flag_change_from_idle() {
-    let (jmap, _gmail, _graph, shared) = routers();
-
-    let (server, mut client) = tokio::io::duplex(32 * 1024);
-    let (_tx, rx) = watch::channel(false);
-    let fix = std::sync::Arc::clone(&shared.fixture);
-    let task = tokio::spawn(async move {
-        let mut rx = rx;
-        imap::serve_connection(server, imap::Handles::new(fix), &mut rx).await
-    });
-
-    client
-        .write_all(b"a1 LOGIN \"u\" \"p\"\r\na2 SELECT \"INBOX\"\r\n")
-        .await
+/// Drive one or more complete command lines, ending at the last tag.
+async fn imap_exchange(
+    client: &mut tokio::io::BufReader<tokio::io::DuplexStream>,
+    script: &str,
+) -> String {
+    use tokio::io::AsyncBufReadExt;
+    let tag = script
+        .lines()
+        .next_back()
+        .unwrap()
+        .split_whitespace()
+        .next()
         .unwrap();
-    read_until(&mut client, "a2 OK").await;
-    // Another party flags email-002 (UID 2); this session then stores on
-    // it silently and learns nothing of the \Flagged it did not set. The
-    // script is a cursor, so "new" runs first.
+    client.write_all(script.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    let tag = format!("{tag} ");
+    loop {
+        let start = out.len();
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            client.read_line(&mut out),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("waiting for {tag}: {out}"))
+        .unwrap();
+        assert_ne!(n, 0, "server closed: {out}");
+        if out[start..].starts_with(&tag) {
+            return out;
+        }
+    }
+}
+
+async fn imap_selected(
+    shared: &SharedHandles,
+    commands: &str,
+) -> tokio::io::BufReader<tokio::io::DuplexStream> {
+    let (server, client) = tokio::io::duplex(256);
+    let mut client = tokio::io::BufReader::new(client);
+    let handles = imap::Handles::new(std::sync::Arc::clone(&shared.fixture));
+    tokio::spawn(async move {
+        let (_tx, mut rx) = watch::channel(false);
+        imap::serve_connection(server, handles, &mut rx)
+            .await
+            .unwrap();
+    });
+    let open = imap_exchange(&mut client, commands).await;
+    assert!(open.contains(" EXISTS\r\n"), "{open}");
+    client
+}
+
+const SELECT_INBOX: &str = "a LOGIN u p\r\nb SELECT INBOX\r\n";
+const QRESYNC_INBOX: &str = "a LOGIN u p\r\nb ENABLE QRESYNC\r\nc EXAMINE INBOX\r\n";
+
+#[tokio::test]
+async fn imap_noop_coalesces_membership_and_flags_once_across_idle() {
+    let (jmap, _, _, shared) = routers();
+    let mut client = imap_selected(&shared, SELECT_INBOX).await;
+    // The count stays at two. UID 2 moves down one position and UID 3
+    // arrives. The flag report must use the surviving message's new seq.
+    for change in ["new", "change", "delete"] {
+        step(&jmap, change).await;
+    }
+    let poll = imap_exchange(
+        &mut client,
+        "c NOOP\r\nd NOOP\r\ne IDLE\r\nDONE\r\nf NOOP\r\n",
+    )
+    .await;
+    assert_eq!(
+        poll,
+        "* 1 EXPUNGE\r\n* 2 EXISTS\r\n* 0 RECENT\r\n\
+        * 1 FETCH (UID 2 FLAGS (\\Flagged \\Seen))\r\n\
+        c OK NOOP completed\r\nd OK NOOP completed\r\n\
+        + idling\r\ne OK IDLE terminated\r\nf OK NOOP completed\r\n"
+    );
+}
+
+#[tokio::test]
+async fn imap_uid_fetch_separates_live_and_historical_removals() {
+    let (jmap, _, _, shared) = routers();
+    let mut client = imap_selected(&shared, QRESYNC_INBOX).await;
+    for change in ["new", "change", "delete"] {
+        step(&jmap, change).await;
+    }
+    let out = imap_exchange(
+        &mut client,
+        "d UID FETCH 1,3 (UID FLAGS) (CHANGEDSINCE 1 VANISHED)\r\ne NOOP\r\n",
+    )
+    .await;
+    assert_eq!(
+        out,
+        "* VANISHED (EARLIER) 1\r\n* VANISHED 1\r\n* 2 EXISTS\r\n* 0 RECENT\r\n\
+        * 1 FETCH (UID 2 FLAGS (\\Flagged \\Seen) MODSEQ (3))\r\n\
+        * 2 FETCH (UID 3 FLAGS () MODSEQ (2))\r\n\
+        d OK UID FETCH completed\r\ne OK NOOP completed\r\n"
+    );
+}
+
+/// The first FETCH is larger than the duplex buffer, so the second
+/// writer can remove UID 1 while the server is still sending that row.
+/// UID 2 must stay at position 2 until the next command announces it.
+#[tokio::test]
+async fn imap_numbering_survives_a_write_during_the_unsolicited_response() {
+    for (command, reply) in [
+        (
+            "FETCH 2 UID",
+            "* 2 FETCH (UID 2)\r\nc OK UID FETCH completed",
+        ),
+        (
+            "STORE 2 +FLAGS (\\Seen)",
+            "* 2 FETCH (UID 2 FLAGS (\\Seen))\r\nc OK UID STORE completed",
+        ),
+    ] {
+        let (_, _, _, shared) = routers();
+        let mut client = imap_selected(&shared, SELECT_INBOX).await;
+        let mut writer = imap_selected(&shared, SELECT_INBOX).await;
+        let keyword = "k".repeat(768);
+        let update = format!("c UID STORE 1 FLAGS.SILENT ({keyword})\r\n");
+        assert_eq!(
+            imap_exchange(&mut writer, &update).await,
+            "c OK UID STORE completed\r\n"
+        );
+        client
+            .write_all(format!("c UID {command}\r\n").as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(client.read_u8().await.unwrap(), b'*');
+        let moved = imap_exchange(&mut writer, "d UID MOVE 1 Archive\r\n").await;
+        assert!(moved.contains("* 1 EXPUNGE\r\n"), "{moved}");
+        let rest = imap_exchange(&mut client, "d NOOP\r\n").await;
+        assert_eq!(
+            rest,
+            format!(
+                " 1 FETCH (UID 1 FLAGS ({keyword}))\r\n{reply}\r\n\
+            * 1 EXPUNGE\r\n* 0 RECENT\r\nd OK NOOP completed\r\n"
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn imap_refusal_reports_changes_but_reselection_starts_with_closed() {
+    let (jmap, _, _, shared) = routers();
+    let mut client = imap_selected(&shared, QRESYNC_INBOX).await;
+    step(&jmap, "new").await;
+    let refused = imap_exchange(&mut client, "d UID STORE 2 +FLAGS (\\Draft)\r\n").await;
+    assert!(
+        refused.starts_with("* 3 EXISTS\r\n* 0 RECENT\r\nd NO [READ-ONLY]"),
+        "{refused}"
+    );
+    step(&jmap, "change").await;
+    let copy = imap_exchange(&mut client, "e UID COPY 2 Archive\r\nf NOOP\r\n").await;
+    assert_eq!(
+        copy,
+        "* 2 FETCH (UID 2 FLAGS (\\Flagged \\Seen) MODSEQ (3))\r\n\
+        e OK [COPYUID 1 2 1] UID COPY completed\r\nf OK NOOP completed\r\n"
+    );
+    step(&jmap, "delete").await;
+    let reopen = imap_exchange(&mut client, "g SELECT Archive\r\nh NOOP\r\n").await;
+    assert!(
+        reopen.starts_with("* OK [CLOSED] previous mailbox closed\r\n* 1 EXISTS\r\n"),
+        "{reopen}"
+    );
+    assert!(!reopen.contains("VANISHED"), "{reopen}");
+}
+
+#[tokio::test]
+async fn imap_sequence_search_keeps_slots_until_a_safe_command() {
+    for login in [SELECT_INBOX, QRESYNC_INBOX] {
+        let (jmap, _, _, shared) = routers();
+        let mut client = imap_selected(&shared, login).await;
+        for change in ["new", "change", "delete"] {
+            step(&jmap, change).await;
+        }
+        let out = imap_exchange(
+            &mut client,
+            "d UID SEARCH OR (NOT 1,3) UID 99\r\ne UID SEARCH 1\r\nf UID SEARCH *\r\n",
+        )
+        .await;
+        let extra = if login == QRESYNC_INBOX {
+            " MODSEQ (3)"
+        } else {
+            ""
+        };
+        assert_eq!(
+            out,
+            format!(
+                "* 3 EXISTS\r\n* 0 RECENT\r\n\
+            * 2 FETCH (UID 2 FLAGS (\\Flagged \\Seen){extra})\r\n\
+            * SEARCH 2\r\nd OK UID SEARCH completed\r\n\
+            * SEARCH\r\ne OK UID SEARCH completed\r\n\
+            * SEARCH 3\r\nf OK UID SEARCH completed\r\n"
+            )
+        );
+        let removal = if login == QRESYNC_INBOX {
+            "* VANISHED 1"
+        } else {
+            "* 1 EXPUNGE"
+        };
+        let out = imap_exchange(&mut client, "g UID SEARCH UID 2\r\nh UID FETCH 2 UID\r\n").await;
+        assert_eq!(
+            out,
+            format!(
+                "{removal}\r\n* 0 RECENT\r\n* SEARCH 2\r\ng OK UID SEARCH completed\r\n\
+            * 1 FETCH (UID 2)\r\nh OK UID FETCH completed\r\n"
+            )
+        );
+    }
+}
+
+#[tokio::test]
+async fn imap_store_reports_external_flags_before_writing_and_never_echoes_silent() {
+    let (jmap, _, _, shared) = routers();
+    let mut client = imap_selected(&shared, SELECT_INBOX).await;
+    let mut writer = imap_selected(&shared, SELECT_INBOX).await;
     step(&jmap, "new").await;
     step(&jmap, "change").await;
-    client
-        .write_all(b"a3 UID STORE 2 +FLAGS.SILENT (\\Answered)\r\na4 IDLE\r\n")
-        .await
-        .unwrap();
-    let entry = read_until(&mut client, "FETCH").await;
-    assert!(
-        entry.contains("* 2 FETCH (UID 2 FLAGS (") && entry.contains("\\Flagged"),
-        "the external change is reported on IDLE entry: {entry:?}"
+    let out = imap_exchange(
+        &mut client,
+        "c UID STORE 3 (UNCHANGEDSINCE 2) +FLAGS (\\Draft)\r\nd NOOP\r\n",
+    )
+    .await;
+    assert_eq!(
+        out,
+        "* 3 EXISTS\r\n* 0 RECENT\r\n\
+        * 2 FETCH (UID 2 FLAGS (\\Flagged \\Seen) MODSEQ (3))\r\n\
+        * 3 FETCH (UID 3 FLAGS (\\Draft) MODSEQ (4))\r\n\
+        c OK UID STORE completed\r\nd OK NOOP completed\r\n"
     );
+    // Even a change on the very UID we silently store must reach us.
+    imap_exchange(&mut writer, "c UID STORE 2 +FLAGS.SILENT (\\Deleted)\r\n").await;
+    step(&jmap, "delete").await;
+    let out = imap_exchange(
+        &mut client,
+        "e UID STORE 2 +FLAGS.SILENT (\\Answered)\r\nf NOOP\r\ng IDLE\r\nDONE\r\nh NOOP\r\n",
+    )
+    .await;
+    assert_eq!(
+        out,
+        "* 1 EXPUNGE\r\n* 0 RECENT\r\n\
+        * 1 FETCH (UID 2 FLAGS (\\Deleted \\Flagged \\Seen) MODSEQ (5))\r\n\
+        * 1 FETCH (UID 2 MODSEQ (7))\r\ne OK UID STORE completed\r\n\
+        f OK NOOP completed\r\n+ idling\r\ng OK IDLE terminated\r\nh OK NOOP completed\r\n"
+    );
+}
 
-    client.write_all(b"DONE\r\n").await.unwrap();
-    read_until(&mut client, "a4 OK").await;
-    drop(client);
-    let _ = task.await;
+#[tokio::test]
+async fn imap_move_and_expunge_number_after_external_removals() {
+    for command in ["UID MOVE 3 Archive", "UID EXPUNGE 3"] {
+        let (_, _, _, shared) = routers_toml("fixtures/imap-uid-reset.toml");
+        let mut client = imap_selected(&shared, SELECT_INBOX).await;
+        let mut writer = imap_selected(&shared, SELECT_INBOX).await;
+        imap_exchange(&mut client, "c UID STORE 3 +FLAGS.SILENT (\\Deleted)\r\n").await;
+        imap_exchange(&mut writer, "c UID MOVE 1:2 Archive\r\n").await;
+        let out = imap_exchange(&mut client, &format!("d {command}\r\ne NOOP\r\n")).await;
+        let own = out
+            .strip_prefix("* 2 EXPUNGE\r\n* 1 EXPUNGE\r\n* 0 RECENT\r\n")
+            .unwrap();
+        if command.starts_with("UID MOVE") {
+            assert!(own.starts_with("* OK [COPYUID "), "{own}");
+        }
+        assert!(own.contains("* 1 EXPUNGE\r\nd OK "), "{own}");
+        assert!(
+            own.ends_with("completed\r\ne OK NOOP completed\r\n"),
+            "{own}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn imap_shared_selection_tracks_owner_and_ignores_unannounced_uids() {
+    let (_, _, _, shared) = routers_toml("fixtures/imap-shared-copy.toml");
+    let mut client = imap_selected(&shared,
+        "a LOGIN alice@example.com p\r\nb ENABLE QRESYNC\r\nc EXAMINE #user/bob@example.com/INBOX\r\n").await;
+    let mut bob = imap_selected(&shared, "a LOGIN bob@example.com p\r\nb SELECT INBOX\r\n").await;
+    let mut alice =
+        imap_selected(&shared, "a LOGIN alice@example.com p\r\nb SELECT INBOX\r\n").await;
+    imap_exchange(&mut alice, "c UID STORE 1 +FLAGS (\\Draft)\r\n").await;
+    let append = imap_exchange(&mut bob, "c APPEND INBOX {3}\r\nabc\r\nd NOOP\r\n").await;
+    assert!(
+        append.contains("* 2 EXISTS\r\n* 0 RECENT\r\nc OK [APPENDUID "),
+        "{append}"
+    );
+    imap_exchange(
+        &mut bob,
+        "e UID MOVE 2 Archive\r\nf UID STORE 1 +FLAGS (\\Seen)\r\n",
+    )
+    .await;
+    let out = imap_exchange(&mut client, "d CAPABILITY\r\n").await;
+    assert!(
+        out.starts_with("* 1 FETCH (UID 1 FLAGS (\\Seen) MODSEQ (4))\r\n* CAPABILITY "),
+        "{out}"
+    );
 }
 
 /// Drive the complete HTTP upgrade, including bytes already read beyond

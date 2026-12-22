@@ -57,17 +57,15 @@
 //! `docs/protocols/imap.md` § "Mailbox incarnations" and
 //! § "UID-space reset".
 //!
-//! # IDLE
+//! # Selected mailbox updates
 //!
-//! `Conn::cmd_idle` registers a waiter on the shared `PushHub` for the
-//! owning account (before its first sync, so no change is lost). On each
-//! wake, and once on entry, `emit_idle_updates` diffs the selected
-//! mailbox against the session's view (the UIDs it was told of, each
-//! with the modseq its flags were last reported at) and emits removals
-//! (`* VANISHED` once QRESYNC is enabled, else `* n EXPUNGE` highest
-//! first), arrivals (`EXISTS` / `RECENT`) and flag changes. The wake
-//! carries no payload, so coalesced wakes still yield one correct diff.
-//! IDLE has no observability log of its own.
+//! Command boundaries and IDLE share one announced sequence map. UID
+//! commands snapshot the diff under the guard that numbers their own
+//! responses, then send it first. A sequence-number SEARCH defers
+//! removals and keeps the old positions until a safe boundary.
+//! `Conn::cmd_idle` registers a waiter on the owning account before its
+//! first sync. Each wake triggers the same diff, so coalescing wakes
+//! loses no updates. IDLE has no observability log of its own.
 //!
 //! # Mutations
 //!
@@ -393,19 +391,18 @@ struct Selection {
     /// are read live per command, so when they move mid-session the
     /// difference is announced untagged (`Conn::refresh_selection_status`).
     announced: SelectionStatus,
-    /// The session's message view: every UID the session has been told
-    /// exists (by SELECT / EXAMINE or an IDLE `EXISTS`), in sequence
-    /// order, each with the modseq at which its flags were last
-    /// reported to this session (or established by SELECT; the client
-    /// must FETCH an arrival before relying on its flags). IDLE diffs
-    /// the live mailbox against it ([`sync_view`]): a UID never
-    /// announced is never reported gone (RFC 7162 3.2.10.2), and a flag
-    /// change already reported is not repeated. A baseline moves only
-    /// when FLAGS were actually sent for the UID: a `.SILENT` STORE
-    /// leaves it, so an external change it overwrote stays reportable.
-    /// Commands other than IDLE do not announce changes; their
-    /// sequence numbers come from the live mailbox.
-    view: BTreeMap<u32, u64>,
+    view: MailboxView,
+}
+
+/// The sequence map announced by SELECT / EXAMINE and subsequent updates.
+/// Every sync accounts for all changes through one owner modseq. This
+/// also makes polling an unchanged mailbox cheap.
+struct MailboxView {
+    uids: Vec<u32>,
+    modseq: u64,
+    /// A sequence-number SEARCH left expunged slots in the map. Even
+    /// with no further transitions, the next safe command must sync.
+    deferred: bool,
 }
 
 /// What the rights on a selection let the client do, in the two shapes
@@ -830,6 +827,33 @@ impl Conn {
         }
         self.request_log
             .record_with_conn("imap", recorded, detail, Some(self.connection_id));
+        // A replacement SELECT starts with CLOSED. CLOSE and LOGOUT
+        // discard the selection. IDLE syncs after its continuation, UID
+        // commands under their own guard, and extension enablers after
+        // negotiation. Never expunge during plain FETCH / STORE / SEARCH
+        // (RFC 3501 7.4.1), even though these verbs currently get BAD.
+        if self.selection.is_some()
+            && !matches!(
+                cmd_upper.as_str(),
+                "SELECT"
+                    | "EXAMINE"
+                    | "CLOSE"
+                    | "LOGOUT"
+                    | "IDLE"
+                    | "UID"
+                    | "ENABLE"
+                    | "STATUS"
+                    | "APPEND"
+                    | "FETCH"
+                    | "STORE"
+                    | "SEARCH"
+            )
+        {
+            self.catch_up().await?;
+            if self.state == State::Logout {
+                return Ok(());
+            }
+        }
         match cmd_upper.as_str() {
             "CAPABILITY" => self.cmd_capability(parsed.tag).await,
             "STARTTLS" => self.cmd_starttls(parsed.tag, parsed.args, shutdown).await,
@@ -1197,6 +1221,10 @@ impl Conn {
             self.write_line(&format!("* ENABLED {}", enabled.join(" ")))
                 .await?;
         }
+        self.catch_up().await?;
+        if self.state == State::Logout {
+            return Ok(());
+        }
         self.write_line(&format!("{tag} OK ENABLE completed")).await
     }
 
@@ -1486,28 +1514,56 @@ impl Conn {
             .expect("Selected state requires selected mailbox")
     }
 
-    /// A command reported FLAGS for these `(uid, modseq)` pairs: move
-    /// each known UID's baseline in the session view up to it, so IDLE
-    /// does not repeat the report. A UID the view does not hold is left
-    /// out; only an IDLE `EXISTS` announces membership.
-    fn note_flags_reported(&mut self, reported: &[(u32, u64)]) {
-        let Some(sel) = self.selection.as_mut() else {
-            return;
+    /// Snapshot all external changes before resolving UIDs or mutating.
+    /// Under this same guard the command can then use live positions.
+    /// Send the snapshot even on a rights refusal or a failed target.
+    /// None means the tagged refusal or BYE has already been sent.
+    async fn uid_write<T>(
+        &mut self,
+        tag: &str,
+        write: impl FnOnce(&Self, &mut Fixture) -> Result<T, String>,
+    ) -> std::io::Result<Option<(T, u64)>> {
+        let snapshot = {
+            let mut fix = self.fixture.write().expect("fixture lock poisoned");
+            (!self.selection_is_stale(&fix)).then(|| {
+                let updates = self.pending_updates(&fix, false);
+                let outcome = write(self, &mut fix);
+                let modseq = fix.imap_highestmodseq(self.effective_account());
+                (updates, outcome, modseq)
+            })
         };
-        for (uid, modseq) in reported {
-            if let Some(known) = sel.view.get_mut(uid) {
-                *known = (*known).max(*modseq);
+        let Some((updates, outcome, modseq)) = snapshot else {
+            self.bye_stale_selection().await?;
+            return Ok(None);
+        };
+        self.emit_updates(updates).await?;
+        match outcome {
+            Ok(result) => {
+                // STORE (even .SILENT) and COPY must not echo our own
+                // changes on the next poll. MOVE and EXPUNGE also remove
+                // their reported UIDs from the map before completing.
+                let sel = self
+                    .selection
+                    .as_mut()
+                    .expect("UID command requires SELECT");
+                sel.view.modseq = modseq;
+                Ok(Some((result, modseq)))
+            }
+            Err(tail) => {
+                self.write_line(&format!("{tag} {tail}")).await?;
+                Ok(None)
             }
         }
     }
 
-    /// A command reported these UIDs expunged (UID EXPUNGE, UID MOVE):
-    /// the session no longer holds them.
-    fn note_removed(&mut self, uids: &[u32]) {
-        if let Some(sel) = self.selection.as_mut() {
-            for uid in uids {
-                sel.view.remove(uid);
-            }
+    fn note_removed(&mut self, removed: &[u32]) {
+        if !removed.is_empty() {
+            let sel = self
+                .selection
+                .as_mut()
+                .expect("UID command requires SELECT");
+            let gone: HashSet<_> = removed.iter().copied().collect();
+            sel.view.uids.retain(|uid| !gone.contains(uid));
         }
     }
 
@@ -1617,15 +1673,32 @@ impl Conn {
         // another's UIDVALIDITY. The name resolves exactly as SELECT
         // resolves it, personal or `#user/<owner>/...`, and a shared
         // mailbox reports its OWNER's counts and modseq.
+        if parsed
+            .items
+            .iter()
+            .any(|item| item.eq_ignore_ascii_case("HIGHESTMODSEQ"))
+        {
+            self.condstore_enabled = true;
+        }
         let snapshot = {
             let fix = self.fix_read();
-            open_for_read(&fix, &self.account_id, &parsed.name, "STATUS").map(|resolved| {
-                let counts = mailbox_counts(&fix, &resolved.account_id, &resolved.fixture_id);
-                let uidvalidity = fix.imap_uidvalidity(&resolved.fixture_id);
-                let hms = fix.imap_highestmodseq(&resolved.account_id);
-                (resolved, counts, uidvalidity, hms)
+            (!self.selection_is_stale(&fix)).then(|| {
+                let updates = self.pending_updates(&fix, false);
+                let status =
+                    open_for_read(&fix, &self.account_id, &parsed.name, "STATUS").map(|resolved| {
+                        let counts =
+                            mailbox_counts(&fix, &resolved.account_id, &resolved.fixture_id);
+                        let uidvalidity = fix.imap_uidvalidity(&resolved.fixture_id);
+                        let hms = fix.imap_highestmodseq(&resolved.account_id);
+                        (resolved, counts, uidvalidity, hms)
+                    });
+                (updates, status)
             })
         };
+        let Some((updates, snapshot)) = snapshot else {
+            return self.bye_stale_selection().await;
+        };
+        self.emit_updates(updates).await?;
         let (entry, counts, uidvalidity, hms) = match snapshot {
             Ok(s) => s,
             Err(tail) => return self.write_line(&format!("{tag} {tail}")).await,
@@ -1638,12 +1711,7 @@ impl Conn {
                 "RECENT" => "RECENT 0".to_string(),
                 "UIDNEXT" => format!("UIDNEXT {}", counts.uidnext),
                 "UIDVALIDITY" => format!("UIDVALIDITY {uidvalidity}"),
-                "HIGHESTMODSEQ" => {
-                    // RFC 7162 3.1: STATUS HIGHESTMODSEQ is a
-                    // CONDSTORE-enabling command.
-                    self.condstore_enabled = true;
-                    format!("HIGHESTMODSEQ {hms}")
-                }
+                "HIGHESTMODSEQ" => format!("HIGHESTMODSEQ {hms}"),
                 _ => continue,
             };
             items.push(pair);
@@ -1800,7 +1868,14 @@ impl Conn {
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let view = live_view(&fix, &owner, &entry_id);
+                    let view = MailboxView {
+                        uids: mailbox_messages(&fix, &owner, &entry_id)
+                            .into_iter()
+                            .map(|(uid, _)| uid)
+                            .collect(),
+                        modseq: highestmodseq,
+                        deferred: false,
+                    };
                     // Captured under this guard, not re-read when the
                     // selection is recorded below: a reset landing while the
                     // response is written must leave this session holding the
@@ -2176,6 +2251,11 @@ impl Conn {
                         return Ok(());
                     }
                     if strip_crlf(&line).trim().eq_ignore_ascii_case("DONE") {
+                        // DONE can win the select over an already queued wake.
+                        self.emit_idle_updates().await?;
+                        if self.state == State::Logout {
+                            return Ok(());
+                        }
                         return self
                             .write_line(&format!("{tag} OK IDLE terminated"))
                             .await;
@@ -2194,32 +2274,46 @@ impl Conn {
         }
     }
 
-    /// Diff the selected mailbox against the session's view
-    /// ([`sync_view`], one guard) and emit what changed, then adopt the
-    /// live mailbox as the view. Diffing against what the session was
-    /// told (rather than acting on a wake payload) keeps the output
-    /// correct when several mutations coalesce into one wake. Order:
-    /// removals, then arrivals, then flag changes numbered in the
-    /// resulting view.
     async fn emit_idle_updates(&mut self) -> std::io::Result<()> {
-        // Epoch first: a UID-space reset can renumber messages without
-        // changing the set of live UID numbers, so the numeric diff below
-        // would report nothing at all.
-        let sync: Option<ViewSync> = {
+        self.catch_up().await?;
+        if self.state != State::Logout {
+            self.refresh_selection_status().await?;
+        }
+        Ok(())
+    }
+
+    /// For IDLE and commands that do not themselves number messages.
+    /// UID commands take this snapshot inside their own critical section.
+    async fn catch_up(&mut self) -> std::io::Result<()> {
+        let sync = {
             let fix = self.fix_read();
-            match &self.selection {
-                Some(sel) if !self.selection_is_stale(&fix) => Some(sync_view(
-                    &fix,
-                    &sel.owner,
-                    &sel.mailbox_id,
-                    &sel.view,
-                    self.condstore_enabled,
-                )),
-                _ => None,
-            }
+            (!self.selection_is_stale(&fix)).then(|| self.pending_updates(&fix, false))
         };
+        match sync {
+            Some(updates) => self.emit_updates(updates).await,
+            None => self.bye_stale_selection().await,
+        }
+    }
+
+    /// Caller has checked the selection epoch under this same guard.
+    fn pending_updates(&self, fix: &Fixture, defer_removals: bool) -> Option<ViewSync> {
+        let sel = self.selection.as_ref()?;
+        let modseq = fix.imap_highestmodseq(&sel.owner);
+        if modseq == sel.view.modseq && (!sel.view.deferred || defer_removals) {
+            return None;
+        }
+        Some(sync_view(
+            fix,
+            sel,
+            modseq,
+            self.condstore_enabled,
+            defer_removals,
+        ))
+    }
+
+    async fn emit_updates(&mut self, sync: Option<ViewSync>) -> std::io::Result<()> {
         let Some(sync) = sync else {
-            return self.bye_stale_selection().await;
+            return Ok(());
         };
         // Removals. Once QRESYNC is enabled every expunge report is
         // `* VANISHED <uids>`, IDLE included (RFC 7162 3.2.10.2: no
@@ -2240,7 +2334,7 @@ impl Conn {
         // Arrivals report the new mailbox total. RECENT counts flags
         // (RFC 3501 7.3.2), and this mock never sets \Recent.
         if sync.arrivals > 0 {
-            self.write_line(&format!("* {} EXISTS", sync.exists))
+            self.write_line(&format!("* {} EXISTS", sync.view.uids.len()))
                 .await?;
         }
         if sync.arrivals > 0 || !sync.removed.is_empty() {
@@ -2253,9 +2347,7 @@ impl Conn {
         if let Some(sel) = self.selection.as_mut() {
             sel.view = sync.view;
         }
-        // An ACL grant / revoke advances the owner's state too, so it
-        // wakes this idler; announce what it changed.
-        self.refresh_selection_status().await
+        Ok(())
     }
 
     async fn cmd_uid(&mut self, tag: &str, args: &str) -> std::io::Result<()> {
@@ -2386,22 +2478,9 @@ impl Conn {
             }
         }
 
-        // Snapshot the rendered FETCH lines up front so the read
-        // Snapshot just the (seq, uid, Email) triples we'll
-        // render under one read guard. Holding owned Email clones
-        // (vs. holding the read guard across the writes) keeps the
-        // determinism contract: every FETCH response on this line
-        // sees the same fixture image. Pre-fix we materialised the
-        // fully-rendered FETCH lines upfront; for a 10k-message
-        // FETCH with bodies that peaked RAM at the entire mailbox
-        // of rendered text. Snapshotting Email clones then
-        // rendering+writing one at a time lets each entry's render
-        // strings get reclaimed before the next is built.
-        //
-        // Sequence number is the message's position in the live
-        // mailbox view (1-based), not the UID. UIDs can have gaps
-        // after EXPUNGE / mailboxIds-removal; sequence numbers
-        // never do.
+        // Take the diff, earlier removals and numbered rows together
+        // after the callback. Clone matching emails so we can release
+        // the guard and render one body at a time during the writes.
         // RFC 7162 3.2.6: with VANISHED, expunged UIDs in the requested
         // set are reported as `* VANISHED (EARLIER) <uids>` before the
         // FETCH responses. The mock keeps no per-expunge modseq, so it
@@ -2409,36 +2488,18 @@ impl Conn {
         // server to over-report, and the client must tolerate it.
         // `*` resolves once for the command, so the VANISHED report and
         // the FETCH lines read the same set.
-        let mut resolved: Option<ResolvedUidSet> = None;
-        if vanished {
-            let gone: Option<Vec<u32>> = {
-                let fix = self.fix_read();
-                (!self.selection_is_stale(&fix)).then(|| {
-                    let r = set.resolve_in(&fix, self.effective_account(), &selected_id);
-                    let gone = expunged_uids(&fix, &selected_id, Some(&r));
-                    resolved = Some(r);
-                    gone
-                })
-            };
-            let Some(gone) = gone else {
-                return self.bye_stale_selection().await;
-            };
-            if !gone.is_empty() {
-                self.write_line(&format!(
-                    "* VANISHED (EARLIER) {}",
-                    format_uid_ranges(&gone)
-                ))
-                .await?;
-            }
-        }
-        let snapshot: Option<Vec<(u32, u32, u64, Email)>> = {
+        let snapshot = {
             let fix = self.fix_read();
             let acct = self.effective_account();
             (!self.selection_is_stale(&fix)).then(|| {
-                let set = resolved
-                    .take()
-                    .unwrap_or_else(|| set.resolve_in(&fix, acct, &selected_id));
-                mailbox_messages(&fix, acct, &selected_id)
+                let updates = self.pending_updates(&fix, false);
+                let set = set.resolve_in(&fix, acct, &selected_id);
+                let gone = if vanished {
+                    expunged_uids(&fix, &selected_id, Some(&set))
+                } else {
+                    Vec::new()
+                };
+                let rows: Vec<_> = mailbox_messages(&fix, acct, &selected_id)
                     .into_iter()
                     .enumerate()
                     .filter(|(_, (uid, _))| set.matches(*uid))
@@ -2461,21 +2522,24 @@ impl Conn {
                         let seq = u32::try_from(live_idx + 1).expect("seq fits in u32");
                         Some((seq, uid, modseq, email.clone()))
                     })
-                    .collect()
+                    .collect();
+                (updates, gone, rows)
             })
         };
-        let Some(snapshot) = snapshot else {
+        let Some((updates, gone, snapshot)) = snapshot else {
             return self.bye_stale_selection().await;
         };
-        // FLAGS reported here are flags the session now knows, so a
-        // CHANGEDSINCE result is not repeated by the next IDLE.
-        if attrs.contains(&FetchAttr::Flags) {
-            let reported: Vec<(u32, u64)> = snapshot
-                .iter()
-                .map(|(_, uid, modseq, _)| (*uid, *modseq))
-                .collect();
-            self.note_flags_reported(&reported);
+        // RFC 7162 3.2.6 requires EARLIER before *any* FETCH,
+        // including unsolicited flags in the command-boundary diff.
+        if !gone.is_empty() {
+            self.write_line(&format!(
+                "* VANISHED (EARLIER) {}",
+                format_uid_ranges(&gone)
+            ))
+            .await?;
         }
+
+        self.emit_updates(updates).await?;
 
         // Per-attachment-byte sleep. Walk requested BODY[section]
         // attrs; each that resolves (through the MIME tree) to an
@@ -2564,7 +2628,6 @@ impl Conn {
             self.condstore_enabled = true;
         }
         let report_modseq = self.condstore_enabled;
-        let mut flags_reported: Vec<(u32, u64)> = Vec::new();
         // Mutate under a write guard, collect the per-message FETCH
         // lines for emission *after* the guard drops. Every matched
         // message contributes one transition entry under
@@ -2578,85 +2641,74 @@ impl Conn {
         //
         // The write gate and the per-flag rights are read under this same
         // write guard, so a revoke cannot land between check and mutation.
-        let (lines, modified, stale, refused): (Vec<String>, Vec<u32>, bool, Option<String>) = {
-            let mut fix = self.fixture.write().expect("fixture lock poisoned");
-            // A stale selection resolves no UIDs (so nothing mutates)
-            // and ends the session below.
-            let stale = self.selection_is_stale(&fix);
-            let held = self.live_selection_rights(&fix);
-            let refused = if stale {
-                None
-            } else {
-                self.selection_write_refusal(&fix, "UID STORE", "")
+        let Some(((lines, modified), _)) = self
+            .uid_write(tag, |conn, fix| {
+                let held = conn.live_selection_rights(fix);
+                if let Some(tail) = conn
+                    .selection_write_refusal(fix, "UID STORE", "")
                     .or_else(|| store_op.refusal(&held))
-            };
-            let blocked = stale || refused.is_some();
-            let set = set.resolve_in(&fix, &acct, &selected_id);
-            let targets: Vec<(u32, u32, String, u64)> = mailbox_messages(&fix, &acct, &selected_id)
-                .into_iter()
-                .enumerate()
-                .filter(|(_, (uid, _))| !blocked && set.matches(*uid))
-                .map(|(i, (uid, email))| {
-                    let seq = u32::try_from(i + 1).expect("seq fits in u32");
-                    let modseq = fix.email_modseq(&acct, &email.id);
-                    (seq, uid, email.id.clone(), modseq)
-                })
-                .collect();
-            let mut modified: Vec<u32> = Vec::new();
-            let mut applied: Vec<(u32, u32, String)> = Vec::new();
-            let _ = fix.mutate(|f| {
-                let mut diff = crate::fixture::MutationDiff::default();
-                for (seq, uid, id, modseq) in &targets {
-                    // RFC 7162 3.1.3: a message whose MODSEQ is above the
-                    // client's UNCHANGEDSINCE is left untouched and named
-                    // in the tagged `[MODIFIED ...]` code.
-                    if let Some(since) = unchanged_since
-                        && *modseq > since
-                    {
-                        modified.push(*uid);
-                        continue;
+                {
+                    return Err(tail);
+                }
+                let set = set.resolve_in(fix, &acct, &selected_id);
+                let targets: Vec<(u32, u32, String, u64)> =
+                    mailbox_messages(fix, &acct, &selected_id)
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(_, (uid, _))| set.matches(*uid))
+                        .map(|(i, (uid, email))| {
+                            let seq = u32::try_from(i + 1).expect("seq fits in u32");
+                            let modseq = fix.email_modseq(&acct, &email.id);
+                            (seq, uid, email.id.clone(), modseq)
+                        })
+                        .collect();
+                let mut modified: Vec<u32> = Vec::new();
+                let mut applied: Vec<(u32, u32, String)> = Vec::new();
+                let _ = fix.mutate(|f| {
+                    let mut diff = crate::fixture::MutationDiff::default();
+                    for (seq, uid, id, modseq) in &targets {
+                        // RFC 7162 3.1.3: a message whose MODSEQ is above the
+                        // client's UNCHANGEDSINCE is left untouched and named
+                        // in the tagged `[MODIFIED ...]` code.
+                        if let Some(since) = unchanged_since
+                            && *modseq > since
+                        {
+                            modified.push(*uid);
+                            continue;
+                        }
+                        let Some(email) = f.emails.iter_mut().find(|e| &e.id == id) else {
+                            continue;
+                        };
+                        if store_op.apply_in_place(email, &held) {
+                            diff.email_updated.push(email.id.clone());
+                        }
+                        applied.push((*seq, *uid, id.clone()));
                     }
-                    let Some(email) = f.emails.iter_mut().find(|e| &e.id == id) else {
+                    diff
+                });
+                let mut emitted = Vec::new();
+                for (seq, uid, id) in applied {
+                    let Some(email) = fix.emails.iter().find(|e| e.id == id) else {
                         continue;
                     };
-                    if store_op.apply_in_place(email, &held) {
-                        diff.email_updated.push(email.id.clone());
+                    let modseq = fix.email_modseq(&acct, &id);
+                    let mut items = vec![format!("UID {uid}")];
+                    if !store_op.silent {
+                        items.push(format!("FLAGS ({})", flags_for(email)));
                     }
-                    applied.push((*seq, *uid, id.clone()));
+                    if report_modseq {
+                        items.push(format!("MODSEQ ({modseq})"));
+                    }
+                    if items.len() > 1 {
+                        emitted.push(format!("* {seq} FETCH ({})\r\n", items.join(" ")));
+                    }
                 }
-                diff
-            });
-            let mut emitted = Vec::new();
-            for (seq, uid, id) in applied {
-                let Some(email) = fix.emails.iter().find(|e| e.id == id) else {
-                    continue;
-                };
-                let modseq = fix.email_modseq(&acct, &id);
-                let mut items = vec![format!("UID {uid}")];
-                if !store_op.silent {
-                    items.push(format!("FLAGS ({})", flags_for(email)));
-                    flags_reported.push((uid, modseq));
-                }
-                if report_modseq {
-                    items.push(format!("MODSEQ ({modseq})"));
-                }
-                if items.len() > 1 {
-                    emitted.push(format!("* {seq} FETCH ({})\r\n", items.join(" ")));
-                }
-            }
-            (emitted, modified, stale, refused)
+                Ok((emitted, modified))
+            })
+            .await?
+        else {
+            return Ok(());
         };
-        // The session now knows these messages' flags as of the modseq
-        // just reported. A `.SILENT` store reports no FLAGS, so it moves
-        // no baseline: an external change it did not overwrite must still
-        // reach an idler.
-        self.note_flags_reported(&flags_reported);
-        if stale {
-            return self.bye_stale_selection().await;
-        }
-        if let Some(tail) = refused {
-            return self.write_line(&format!("{tag} {tail}")).await;
-        }
 
         for line in lines {
             self.write_response(&line).await?;
@@ -2724,79 +2776,61 @@ impl Conn {
         };
         let selected_id = self.selected_id();
         let acct = self.effective_account().to_string();
-        // `Err` carries the whole tagged-response tail.
-        let stale: bool;
-        // `Ok` carries the COPYUID code (possibly empty).
-        let outcome: Result<String, String> = {
-            let mut fix = self.fixture.write().expect("fixture lock poisoned");
-            stale = self.selection_is_stale(&fix);
-            let target = if stale {
-                Err(String::new())
-            } else {
-                copy_move_target(
-                    &fix,
-                    &self.account_id,
+        let Some((code, _)) = self
+            .uid_write(tag, |conn, fix| {
+                let target = copy_move_target(
+                    fix,
+                    &conn.account_id,
                     &selected_id,
                     &target_name,
                     "UID COPY",
                     None,
-                )
-            };
-            match target {
-                _ if stale => Ok(String::new()),
-                Err(tail) => Err(tail),
-                Ok(target) => {
-                    let target_id = target.fixture_id;
-                    let cross_owner = target.account_id != acct;
-                    let dst_uidvalidity = fix.imap_uidvalidity(&target_id);
-                    // Ascending by source uid, so the pairs line up.
-                    let matched = matched_messages(&fix, &acct, &selected_id, &set);
-                    let mut pairs: Vec<(u32, u32)> = Vec::new();
-                    let _ = fix.mutate(|f| {
-                        let mut diff = crate::fixture::MutationDiff::default();
-                        for (_, uid, email_id) in matched {
-                            let Some(idx) = f.emails.iter().position(|e| e.id == email_id) else {
-                                continue;
-                            };
-                            if cross_owner {
-                                let source = f.emails[idx].clone();
-                                let (new_id, dst) = mint_cross_account_copy(
-                                    f,
-                                    &source,
-                                    &target.account_id,
-                                    &target_id,
-                                    &target.rights,
-                                );
-                                diff.email_created.push(new_id);
-                                pairs.push((uid, dst));
-                                continue;
-                            }
-                            let email = &mut f.emails[idx];
-                            if !email.mailbox_ids.iter().any(|id| id == &target_id) {
-                                email.mailbox_ids.push(target_id.clone());
-                                diff.email_updated.push(email.id.clone());
-                                // Allocate a fresh UID in the
-                                // target mailbox; never reused.
-                                let dst = f.assign_uid(&target_id, email_id.clone());
-                                pairs.push((uid, dst));
-                            }
+                )?;
+                let target_id = target.fixture_id;
+                let cross_owner = target.account_id != acct;
+                let dst_uidvalidity = fix.imap_uidvalidity(&target_id);
+                // Ascending by source uid, so the pairs line up.
+                let matched = matched_messages(fix, &acct, &selected_id, &set);
+                let mut pairs: Vec<(u32, u32)> = Vec::new();
+                let _ = fix.mutate(|f| {
+                    let mut diff = crate::fixture::MutationDiff::default();
+                    for (_, uid, email_id) in matched {
+                        let Some(idx) = f.emails.iter().position(|e| e.id == email_id) else {
+                            continue;
+                        };
+                        if cross_owner {
+                            let source = f.emails[idx].clone();
+                            let (new_id, dst) = mint_cross_account_copy(
+                                f,
+                                &source,
+                                &target.account_id,
+                                &target_id,
+                                &target.rights,
+                            );
+                            diff.email_created.push(new_id);
+                            pairs.push((uid, dst));
+                            continue;
                         }
-                        diff
-                    });
-                    Ok(copyuid_code(dst_uidvalidity, &pairs, &target.rights))
-                }
-            }
+                        let email = &mut f.emails[idx];
+                        if !email.mailbox_ids.iter().any(|id| id == &target_id) {
+                            email.mailbox_ids.push(target_id.clone());
+                            diff.email_updated.push(email.id.clone());
+                            // Allocate a fresh UID in the
+                            // target mailbox; never reused.
+                            let dst = f.assign_uid(&target_id, email_id.clone());
+                            pairs.push((uid, dst));
+                        }
+                    }
+                    diff
+                });
+                Ok(copyuid_code(dst_uidvalidity, &pairs, &target.rights))
+            })
+            .await?
+        else {
+            return Ok(());
         };
-        if stale {
-            return self.bye_stale_selection().await;
-        }
-        match outcome {
-            Ok(code) => {
-                self.write_line(&format!("{tag} OK {code}UID COPY completed"))
-                    .await
-            }
-            Err(tail) => self.write_line(&format!("{tag} {tail}")).await,
-        }
+        self.write_line(&format!("{tag} OK {code}UID COPY completed"))
+            .await
     }
 
     /// `APPEND <mailbox> [(<flags>)] ["<date-time>"] <literal>` (RFC 3501
@@ -2843,56 +2877,65 @@ impl Conn {
                 .write_line(&format!("{tag} BAD APPEND invalid mailbox encoding"))
                 .await;
         };
-        let outcome: Result<String, String> = {
+        let snapshot = {
             let mut fix = self.fixture.write().expect("fixture lock poisoned");
-            match resolve_mailbox_in(&fix, &self.account_id, &mailbox) {
-                None if shared_mailbox_path_exists(&fix, &self.account_id, &mailbox) => {
-                    Err(format!(
-                        "NO [NOPERM] APPEND target {} access revoked",
+            (!self.selection_is_stale(&fix)).then(|| {
+                let outcome = match resolve_mailbox_in(&fix, &self.account_id, &mailbox) {
+                    None if shared_mailbox_path_exists(&fix, &self.account_id, &mailbox) => {
+                        Err(format!(
+                            "NO [NOPERM] APPEND target {} access revoked",
+                            quote_mailbox(&mailbox)
+                        ))
+                    }
+                    None => Err(format!(
+                        "NO [TRYCREATE] unknown mailbox {}",
                         quote_mailbox(&mailbox)
-                    ))
-                }
-                None => Err(format!(
-                    "NO [TRYCREATE] unknown mailbox {}",
-                    quote_mailbox(&mailbox)
-                )),
-                Some(target) if !holds(&target.rights, "i") => Err(format!(
-                    "NO [NOPERM] APPEND not permitted on the target folder (requires \"i\", holds {:?})",
-                    target.rights
-                )),
-                Some(target) => {
-                    let uidvalidity = fix.imap_uidvalidity(&target.fixture_id);
-                    let mut uid = 0;
-                    let _ = fix.mutate(|f| {
-                        let received_at = req.date.unwrap_or_else(|| f.delivery_anchor());
-                        let id = f.mint_email_id();
-                        let mut email = crate::fixture::Email::from_raw_rfc822(
-                            id.clone(),
-                            target.account_id.clone(),
-                            None,
-                            vec![target.fixture_id.clone()],
-                            keywords_settable(&req.flags, &target.rights),
-                            received_at,
-                            message,
-                        );
-                        if let Some(thread) = f.reply_thread(&email) {
-                            email.thread_id = thread;
-                        }
-                        f.emails.push(email);
-                        uid = f.assign_uid(&target.fixture_id, id.clone());
-                        crate::fixture::MutationDiff {
-                            email_created: vec![id.clone()],
-                            ..Default::default()
-                        }
-                    });
-                    Ok(if holds(&target.rights, "r") {
-                        format!("[APPENDUID {uidvalidity} {uid}] ")
-                    } else {
-                        String::new()
-                    })
-                }
-            }
+                    )),
+                    Some(target) if !holds(&target.rights, "i") => Err(format!(
+                        "NO [NOPERM] APPEND not permitted on the target folder (requires \"i\", holds {:?})",
+                        target.rights
+                    )),
+                    Some(target) => {
+                        let uidvalidity = fix.imap_uidvalidity(&target.fixture_id);
+                        let mut uid = 0;
+                        let _ = fix.mutate(|f| {
+                            let received_at = req.date.unwrap_or_else(|| f.delivery_anchor());
+                            let id = f.mint_email_id();
+                            let mut email = crate::fixture::Email::from_raw_rfc822(
+                                id.clone(),
+                                target.account_id.clone(),
+                                None,
+                                vec![target.fixture_id.clone()],
+                                keywords_settable(&req.flags, &target.rights),
+                                received_at,
+                                message,
+                            );
+                            if let Some(thread) = f.reply_thread(&email) {
+                                email.thread_id = thread;
+                            }
+                            f.emails.push(email);
+                            uid = f.assign_uid(&target.fixture_id, id.clone());
+                            crate::fixture::MutationDiff {
+                                email_created: vec![id.clone()],
+                                ..Default::default()
+                            }
+                        });
+                        Ok(if holds(&target.rights, "r") {
+                            format!("[APPENDUID {uidvalidity} {uid}] ")
+                        } else {
+                            String::new()
+                        })
+                    }
+                };
+                // Include an append to the selected mailbox in EXISTS
+                // before its tagged APPENDUID, after the full literal.
+                (self.pending_updates(&fix, false), outcome)
+            })
         };
+        let Some((updates, outcome)) = snapshot else {
+            return self.bye_stale_selection().await;
+        };
+        self.emit_updates(updates).await?;
         match outcome {
             Ok(code) => {
                 self.write_line(&format!("{tag} OK {code}APPEND completed"))
@@ -2964,108 +3007,92 @@ impl Conn {
         let mut target_rights = String::new();
 
         let acct = self.effective_account().to_string();
-        // `Err` carries the whole tagged-response tail.
-        let stale: bool;
-        let resolved: Result<(), String> = {
-            let mut fix = self.fixture.write().expect("fixture lock poisoned");
-            stale = self.selection_is_stale(&fix);
-            let target = if stale {
-                Err(String::new())
-            } else {
-                copy_move_target(
-                    &fix,
-                    &self.account_id,
+        let Some(((), hms)) = self
+            .uid_write(tag, |conn, fix| {
+                let target = copy_move_target(
+                    fix,
+                    &conn.account_id,
                     &selected_id,
                     &target_name,
                     "UID MOVE",
-                    Some(&|needed: &str| self.selection_write_refusal(&fix, "UID MOVE", needed)),
-                )
-            };
-            match target {
-                _ if stale => Ok(()),
-                Err(tail) => Err(tail),
-                // Moving into the already-selected mailbox changes no
-                // slots; accept it as a no-op rather than erroring.
-                Ok(target) if target.fixture_id == selected_id => Ok(()),
-                Ok(target) => {
-                    let target_id = target.fixture_id;
-                    let target_account = target.account_id;
-                    let cross_owner = target_account != acct;
-                    target_rights = target.rights;
-                    dst_uidvalidity = fix.imap_uidvalidity(&target_id);
-                    // `(seq, uid, id)` from the shared live view, already
-                    // ascending by uid, so the COPYUID source / dest
-                    // lists line up.
-                    let matched = matched_messages(&fix, &acct, &selected_id, &set);
-                    let _ = fix.mutate(|f| {
-                        let mut diff = crate::fixture::MutationDiff::default();
-                        for (seq, uid, id) in &matched {
-                            let Some(idx) = f.emails.iter().position(|e| &e.id == id) else {
-                                continue;
-                            };
-                            if cross_owner {
-                                // A new message in the target's account;
-                                // the source then leaves the selected
-                                // mailbox as an expunge would, destroyed
-                                // when that was its last membership.
-                                let source = f.emails[idx].clone();
-                                let (new_id, dst) = mint_cross_account_copy(
-                                    f,
-                                    &source,
-                                    &target_account,
-                                    &target_id,
-                                    &target_rights,
-                                );
-                                diff.email_created.push(new_id);
-                                f.emails[idx].mailbox_ids.retain(|m| m != &selected_id);
-                                f.retire_uid(&selected_id, id);
-                                if f.emails[idx].mailbox_ids.is_empty() {
-                                    let owner = f.emails[idx].account_id.clone();
-                                    f.emails.remove(idx);
-                                    diff.email_destroyed.push(id.clone());
-                                    diff.email_destroyed_accounts.push(owner);
-                                } else {
-                                    diff.email_updated.push(id.clone());
-                                }
-                                src_uids.push(*uid);
-                                dst_uids.push(dst);
-                                expunged_seqs.push(*seq);
-                                continue;
-                            }
-                            // Gain the target before dropping the source
-                            // so the message is never momentarily
-                            // folder-less. A message already in the
-                            // target keeps the UID it holds there: a
-                            // second slot would make one email two
-                            // messages of the target, and `retire_uid`
-                            // only ever clears one of them.
-                            let dst = if f.emails[idx].mailbox_ids.iter().any(|m| m == &target_id) {
-                                f.live_uid(&target_id, id)
-                                    .unwrap_or_else(|| f.assign_uid(&target_id, id.clone()))
-                            } else {
-                                f.emails[idx].mailbox_ids.push(target_id.clone());
-                                f.assign_uid(&target_id, id.clone())
-                            };
+                    Some(&|needed: &str| conn.selection_write_refusal(fix, "UID MOVE", needed)),
+                )?;
+                if target.fixture_id == selected_id {
+                    return Ok(());
+                }
+                let target_id = target.fixture_id;
+                let target_account = target.account_id;
+                let cross_owner = target_account != acct;
+                target_rights = target.rights;
+                dst_uidvalidity = fix.imap_uidvalidity(&target_id);
+                // `(seq, uid, id)` from the shared live view, already
+                // ascending by uid, so the COPYUID source / dest
+                // lists line up.
+                let matched = matched_messages(fix, &acct, &selected_id, &set);
+                let _ = fix.mutate(|f| {
+                    let mut diff = crate::fixture::MutationDiff::default();
+                    for (seq, uid, id) in &matched {
+                        let Some(idx) = f.emails.iter().position(|e| &e.id == id) else {
+                            continue;
+                        };
+                        if cross_owner {
+                            // A new message in the target's account;
+                            // the source then leaves the selected
+                            // mailbox as an expunge would, destroyed
+                            // when that was its last membership.
+                            let source = f.emails[idx].clone();
+                            let (new_id, dst) = mint_cross_account_copy(
+                                f,
+                                &source,
+                                &target_account,
+                                &target_id,
+                                &target_rights,
+                            );
+                            diff.email_created.push(new_id);
                             f.emails[idx].mailbox_ids.retain(|m| m != &selected_id);
                             f.retire_uid(&selected_id, id);
+                            if f.emails[idx].mailbox_ids.is_empty() {
+                                let owner = f.emails[idx].account_id.clone();
+                                f.emails.remove(idx);
+                                diff.email_destroyed.push(id.clone());
+                                diff.email_destroyed_accounts.push(owner);
+                            } else {
+                                diff.email_updated.push(id.clone());
+                            }
                             src_uids.push(*uid);
                             dst_uids.push(dst);
                             expunged_seqs.push(*seq);
-                            diff.email_updated.push(id.clone());
+                            continue;
                         }
-                        diff
-                    });
-                    Ok(())
-                }
-            }
+                        // Gain the target before dropping the source
+                        // so the message is never momentarily
+                        // folder-less. A message already in the
+                        // target keeps the UID it holds there: a
+                        // second slot would make one email two
+                        // messages of the target, and `retire_uid`
+                        // only ever clears one of them.
+                        let dst = if f.emails[idx].mailbox_ids.iter().any(|m| m == &target_id) {
+                            f.live_uid(&target_id, id)
+                                .unwrap_or_else(|| f.assign_uid(&target_id, id.clone()))
+                        } else {
+                            f.emails[idx].mailbox_ids.push(target_id.clone());
+                            f.assign_uid(&target_id, id.clone())
+                        };
+                        f.emails[idx].mailbox_ids.retain(|m| m != &selected_id);
+                        f.retire_uid(&selected_id, id);
+                        src_uids.push(*uid);
+                        dst_uids.push(dst);
+                        expunged_seqs.push(*seq);
+                        diff.email_updated.push(id.clone());
+                    }
+                    diff
+                });
+                Ok(())
+            })
+            .await?
+        else {
+            return Ok(());
         };
-        if stale {
-            return self.bye_stale_selection().await;
-        }
-
-        if let Err(tail) = resolved {
-            return self.write_line(&format!("{tag} {tail}")).await;
-        }
 
         // COPYUID goes in an UNTAGGED OK sent BEFORE the expunge report
         // (RFC 9051 section 6.4.8 requires it; RFC 6851 section 4.3
@@ -3104,7 +3131,6 @@ impl Conn {
         // HIGHESTMODSEQ once anything moved. The source is the
         // selection's owner, which `effective_account` names.
         if moved {
-            let hms = self.fix_read().imap_highestmodseq(&acct);
             return self
                 .write_line(&format!(
                     "{tag} OK [HIGHESTMODSEQ {hms}] UID MOVE completed"
@@ -3139,64 +3165,53 @@ impl Conn {
             }
         };
         let selected_id = self.selected_id();
-        let stale: bool;
-        let refused: Option<String>;
-        let expunged_seqs: Vec<(u32, u32)> = {
-            let mut fix = self.fixture.write().expect("fixture lock poisoned");
-            stale = self.selection_is_stale(&fix);
-            // The write gate reads rights under the mutation's own guard.
-            refused = if stale {
-                None
-            } else {
-                self.selection_write_refusal(&fix, "UID EXPUNGE", "e")
-            };
-            let stale = stale || refused.is_some();
-            let mut seqs: Vec<(u32, u32)> = Vec::new();
-            // The `* N EXPUNGE` sequence number is the message's position
-            // in the shared live view (highest first, so no renumbering
-            // arithmetic is needed while emitting).
-            let acct = self.effective_account().to_string();
-            let mut victims: Vec<(u32, u32, String)> =
-                matched_messages(&fix, &acct, &selected_id, &set)
-                    .into_iter()
-                    .filter(|(_, _, id)| {
-                        !stale
-                            && fix
-                                .emails
+        let Some((expunged_seqs, hms)) = self
+            .uid_write(tag, |conn, fix| {
+                if let Some(tail) = conn.selection_write_refusal(fix, "UID EXPUNGE", "e") {
+                    return Err(tail);
+                }
+                let mut seqs: Vec<(u32, u32)> = Vec::new();
+                // The `* N EXPUNGE` sequence number is the message's position
+                // in the shared live view (highest first, so no renumbering
+                // arithmetic is needed while emitting).
+                let acct = conn.effective_account().to_string();
+                let mut victims: Vec<(u32, u32, String)> =
+                    matched_messages(fix, &acct, &selected_id, &set)
+                        .into_iter()
+                        .filter(|(_, _, id)| {
+                            fix.emails
                                 .iter()
                                 .find(|e| &e.id == id)
                                 .is_some_and(|e| e.keywords.iter().any(|k| k == "$deleted"))
-                    })
-                    .collect();
-            let _ = fix.mutate(|f| {
-                let mut diff = crate::fixture::MutationDiff::default();
-                victims.sort_by_key(|(seq, _, _)| std::cmp::Reverse(*seq));
-                seqs = victims.iter().map(|(seq, uid, _)| (*seq, *uid)).collect();
-                for (_seq, _uid, id) in &victims {
-                    let Some(idx) = f.emails.iter().position(|e| &e.id == id) else {
-                        continue;
-                    };
-                    f.emails[idx].mailbox_ids.retain(|m| m != &selected_id);
-                    f.retire_uid(&selected_id, id);
-                    if f.emails[idx].mailbox_ids.is_empty() {
-                        let account_id = f.emails[idx].account_id.clone();
-                        f.emails.remove(idx);
-                        diff.email_destroyed.push(id.clone());
-                        diff.email_destroyed_accounts.push(account_id);
-                    } else {
-                        diff.email_updated.push(id.clone());
+                        })
+                        .collect();
+                let _ = fix.mutate(|f| {
+                    let mut diff = crate::fixture::MutationDiff::default();
+                    victims.sort_by_key(|(seq, _, _)| std::cmp::Reverse(*seq));
+                    seqs = victims.iter().map(|(seq, uid, _)| (*seq, *uid)).collect();
+                    for (_seq, _uid, id) in &victims {
+                        let Some(idx) = f.emails.iter().position(|e| &e.id == id) else {
+                            continue;
+                        };
+                        f.emails[idx].mailbox_ids.retain(|m| m != &selected_id);
+                        f.retire_uid(&selected_id, id);
+                        if f.emails[idx].mailbox_ids.is_empty() {
+                            let account_id = f.emails[idx].account_id.clone();
+                            f.emails.remove(idx);
+                            diff.email_destroyed.push(id.clone());
+                            diff.email_destroyed_accounts.push(account_id);
+                        } else {
+                            diff.email_updated.push(id.clone());
+                        }
                     }
-                }
-                diff
-            });
-            seqs
+                    diff
+                });
+                Ok(seqs)
+            })
+            .await?
+        else {
+            return Ok(());
         };
-        if stale {
-            return self.bye_stale_selection().await;
-        }
-        if let Some(tail) = refused {
-            return self.write_line(&format!("{tag} {tail}")).await;
-        }
         let removed: Vec<u32> = expunged_seqs.iter().map(|(_, uid)| *uid).collect();
         self.note_removed(&removed);
 
@@ -3213,7 +3228,6 @@ impl Conn {
             // removed anything reports the updated HIGHESTMODSEQ on the
             // tagged OK (the same account-wide value UID MOVE sends).
             if !uids.is_empty() {
-                let hms = self.fix_read().imap_highestmodseq(self.effective_account());
                 return self
                     .write_line(&format!(
                         "{tag} OK [HIGHESTMODSEQ {hms}] UID EXPUNGE completed"
@@ -3249,34 +3263,48 @@ impl Conn {
                     .await;
             }
         };
-        let hits: Option<Vec<u32>> = {
+        let defer = matches.iter().any(SearchKey::uses_sequence_numbers);
+        let snapshot = {
             let fix = self.fix_read();
             (!self.selection_is_stale(&fix)).then(|| {
                 let acct = self.effective_account();
-                let keys: Vec<ResolvedKey> = matches
+                let updates = self.pending_updates(&fix, defer);
+                let selection = self.selection.as_ref().expect("UID SEARCH requires SELECT");
+                let view = updates.as_ref().map_or(&selection.view, |sync| &sync.view);
+                let live = mailbox_messages(&fix, acct, &selected_id);
+                let last_uid = live
+                    .last()
+                    .map_or_else(|| fix.uidnext(&selected_id), |(uid, _)| *uid);
+                let last_seq = u32::try_from(view.uids.len()).expect("seq fits in u32");
+                let keys: Vec<_> = matches
                     .iter()
-                    .map(|k| k.resolve(&fix, acct, &selected_id))
+                    .map(|k| k.resolve(last_uid, last_seq))
                     .collect();
-                // Sequence numbers are positions in the one live view.
-                (1u32..)
-                    .zip(mailbox_messages(&fix, acct, &selected_id).iter())
-                    .filter(|(seq, (uid, e))| {
-                        let mut m = SearchMsg {
-                            seq: *seq,
-                            uid: *uid,
-                            email: e,
+                // A retired slot cannot match, but it still occupies its
+                // announced position until its removal goes on the wire.
+                let mut positions = (1u32..).zip(&view.uids);
+                let hits: Vec<_> = live
+                    .into_iter()
+                    .filter_map(|(uid, email)| {
+                        let (seq, _) = positions
+                            .find(|(_, known)| **known == uid)
+                            .expect("every live UID has an announced position");
+                        let mut msg = SearchMsg {
+                            seq,
+                            uid,
+                            email,
                             rendered: None,
                         };
-                        keys.iter().all(|k| k.matches(&mut m))
+                        keys.iter().all(|k| k.matches(&mut msg)).then_some(uid)
                     })
-                    .map(|(_, (uid, _))| *uid)
-                    .collect()
+                    .collect();
+                (updates, hits)
             })
         };
-        let Some(mut hits) = hits else {
+        let Some((updates, hits)) = snapshot else {
             return self.bye_stale_selection().await;
         };
-        hits.sort_unstable();
+        self.emit_updates(updates).await?;
 
         let line = if hits.is_empty() {
             "* SEARCH".to_string()
@@ -3540,13 +3568,10 @@ struct Counts {
     uidnext: u64,
 }
 
-/// The live IMAP view of `mailbox_id`: `(uid, email)` pairs in
-/// sequence order, so the sequence number of an entry is its index
-/// plus one. This is the ONE definition of "the messages in a
-/// mailbox" every IMAP command numbers against - FETCH, STORE,
-/// SEARCH, COPY, MOVE, EXPUNGE, the IDLE diff and the SELECT / STATUS
-/// counts - so a UID and a sequence number mean the same message on
-/// every command of a connection.
+/// Live (uid, email) pairs in UID order. Their one-based positions
+/// give sequence numbers after announcing pending membership changes.
+/// A sequence-number SEARCH uses the same live candidates but numbers
+/// them in the announced map, which can still contain removed slots.
 ///
 /// UIDs come from `Fixture::mailbox_uid_history`: the slot index plus
 /// one is the IMAP UID, never reused. A slot counts only if it holds
@@ -3864,19 +3889,10 @@ fn matched_messages(
         .collect()
 }
 
-/// The live mailbox as a session view: every live UID with its current
-/// modseq. What SELECT / EXAMINE establishes.
-fn live_view(fixture: &Fixture, account_id: &str, mailbox_id: &str) -> BTreeMap<u32, u64> {
-    mailbox_messages(fixture, account_id, mailbox_id)
-        .iter()
-        .map(|(uid, email)| (*uid, fixture.email_modseq(account_id, &email.id)))
-        .collect()
-}
-
 /// One `* <seq> FETCH (UID u FLAGS (..)[ MODSEQ (m)])` line reporting a
 /// message's flags, the shape every unsolicited flag report takes
-/// (QRESYNC SELECT, IDLE). MODSEQ rides along once CONDSTORE is enabled
-/// (RFC 7162 3.2.4).
+/// (QRESYNC SELECT, command boundaries, IDLE). MODSEQ rides along once
+/// CONDSTORE is enabled (RFC 7162 3.2.4).
 fn flags_fetch_line(seq: u32, uid: u32, modseq: u64, email: &Email, with_modseq: bool) -> String {
     let attrs: &[FetchAttr] = if with_modseq {
         &[FetchAttr::Uid, FetchAttr::Flags, FetchAttr::ModSeq]
@@ -3895,56 +3911,54 @@ struct ViewSync {
     removed: Vec<(u32, u32)>,
     /// Live UIDs the view does not hold.
     arrivals: usize,
-    /// Live message count after the sync.
-    exists: usize,
-    /// Rendered FETCH lines for messages in both whose modseq moved past
-    /// the view's baseline, numbered in the live view.
+    /// Flag changes numbered after the membership updates above.
     changed: Vec<String>,
-    /// The live mailbox as the new view.
-    view: BTreeMap<u32, u64>,
+    view: MailboxView,
 }
 
-/// Diff the live mailbox against a session `view`. UIDs only grow within
-/// one incarnation, so arrivals sort after every kept message and the
-/// live position of a kept message is its position once the removals
-/// and the EXISTS are applied: the FETCH numbering below is the one the
-/// client holds at the point the lines are read.
+/// Merge two ascending UID lists. Within an incarnation every arrival
+/// sorts after every previously announced UID. Only a SEARCH containing
+/// sequence numbers keeps removed slots, including trailing ones, in
+/// the new map (RFC 7162 3.2.10.2).
 fn sync_view(
     fixture: &Fixture,
-    account_id: &str,
-    mailbox_id: &str,
-    view: &BTreeMap<u32, u64>,
+    sel: &Selection,
+    modseq: u64,
     with_modseq: bool,
+    defer_removals: bool,
 ) -> ViewSync {
-    let live = mailbox_messages(fixture, account_id, mailbox_id);
-    let live_set: HashSet<u32> = live.iter().map(|(uid, _)| *uid).collect();
-    let removed = view
-        .keys()
-        .enumerate()
-        .filter(|(_, uid)| !live_set.contains(uid))
-        .map(|(i, uid)| (u32::try_from(i + 1).expect("seq fits in u32"), *uid))
-        .collect();
-    let mut arrivals = 0;
+    let live = mailbox_messages(fixture, &sel.owner, &sel.mailbox_id);
+    let mut uids = Vec::with_capacity(live.len());
+    let mut live = live.into_iter().peekable();
+    let mut removed = Vec::new();
     let mut changed = Vec::new();
-    let mut new_view = BTreeMap::new();
-    for (i, (uid, email)) in live.iter().enumerate() {
-        let modseq = fixture.email_modseq(account_id, &email.id);
-        new_view.insert(*uid, modseq);
-        match view.get(uid) {
-            None => arrivals += 1,
-            Some(&known) if modseq > known => {
-                let seq = u32::try_from(i + 1).expect("seq fits in u32");
-                changed.push(flags_fetch_line(seq, *uid, modseq, email, with_modseq));
+    let mut deferred = false;
+    for (i, &uid) in sel.view.uids.iter().enumerate() {
+        if let Some((_, email)) = live.next_if(|(current, _)| *current == uid) {
+            uids.push(uid);
+            let current = fixture.email_modseq(&sel.owner, &email.id);
+            if current > sel.view.modseq {
+                let seq = u32::try_from(uids.len()).expect("seq fits in u32");
+                changed.push(flags_fetch_line(seq, uid, current, email, with_modseq));
             }
-            Some(_) => {}
+        } else if defer_removals {
+            deferred = true;
+            uids.push(uid);
+        } else {
+            removed.push((u32::try_from(i + 1).expect("seq fits in u32"), uid));
         }
     }
+    let arrivals = live.len();
+    uids.extend(live.map(|(uid, _)| uid));
     ViewSync {
         removed,
         arrivals,
-        exists: live.len(),
         changed,
-        view: new_view,
+        view: MailboxView {
+            uids,
+            modseq,
+            deferred,
+        },
     }
 }
 
@@ -4501,30 +4515,26 @@ impl ResolvedKey<'_> {
 }
 
 impl SearchKey {
-    /// Resolve against the selected mailbox. Called once per command,
-    /// like every other set resolution.
-    fn resolve<'k>(
-        &'k self,
-        fixture: &Fixture,
-        account_id: &str,
-        mailbox_id: &str,
-    ) -> ResolvedKey<'k> {
-        let sub = |k: &'k SearchKey| Box::new(k.resolve(fixture, account_id, mailbox_id));
+    fn uses_sequence_numbers(&self) -> bool {
         match self {
-            SearchKey::Uid(set) => {
-                ResolvedKey::Uid(set.resolve_in(fixture, account_id, mailbox_id))
-            }
-            SearchKey::Seq(set) => {
-                let count = mailbox_messages(fixture, account_id, mailbox_id).len();
-                ResolvedKey::Seq(set.resolve(u32::try_from(count).unwrap_or(u32::MAX)))
-            }
+            Self::Seq(_) => true,
+            Self::Not(k) => k.uses_sequence_numbers(),
+            Self::Or(a, b) => a.uses_sequence_numbers() || b.uses_sequence_numbers(),
+            Self::And(keys) => keys.iter().any(Self::uses_sequence_numbers),
+            _ => false,
+        }
+    }
+
+    fn resolve(&self, last_uid: u32, last_seq: u32) -> ResolvedKey<'_> {
+        let sub = |k| Box::new(Self::resolve(k, last_uid, last_seq));
+        match self {
+            SearchKey::Uid(set) => ResolvedKey::Uid(set.resolve(last_uid)),
+            SearchKey::Seq(set) => ResolvedKey::Seq(set.resolve(last_seq)),
             SearchKey::Not(k) => ResolvedKey::Not(sub(k)),
             SearchKey::Or(a, b) => ResolvedKey::Or(sub(a), sub(b)),
-            SearchKey::And(ks) => ResolvedKey::And(
-                ks.iter()
-                    .map(|k| k.resolve(fixture, account_id, mailbox_id))
-                    .collect(),
-            ),
+            SearchKey::And(ks) => {
+                ResolvedKey::And(ks.iter().map(|k| k.resolve(last_uid, last_seq)).collect())
+            }
             plain => ResolvedKey::Plain(plain),
         }
     }

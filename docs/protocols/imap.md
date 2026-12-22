@@ -101,29 +101,9 @@ Also advertised:
 - `STARTTLS` (RFC 3501 6.2.1) - only in the pre-auth `CAPABILITY`
   reply of an unencrypted connection. See "Connection lifecycle".
 
-- `IDLE` (RFC 2177) - advertised in CAPABILITY and implemented. The
-  shared fixture's account transition wakes an idling connection, which
-  diffs the selected mailbox against the session's view (what SELECT
-  and earlier IDLE reports told it) and emits, in this order: removals
-  as `* VANISHED <uids>` once the connection has `ENABLE QRESYNC`d
-  (RFC 7162 3.2.10.2, no `EARLIER`) and as `* n EXPUNGE` (highest
-  sequence first) otherwise; arrivals as `* n EXISTS`; `* 0 RECENT`
-  after membership changes; then `* n FETCH (UID u FLAGS (...))`
-  for each known message whose
-  modseq moved past what the session was last told, with `MODSEQ` once
-  CONDSTORE is enabled. The same diff runs once on IDLE entry, so a
-  change between SELECT and IDLE is reported at once rather than lost
-  to the next wake; a UID the session was never told of is never
-  reported gone. A message's flag baseline moves only when FLAGS are
-  sent for it (SELECT, `UID FETCH ... FLAGS`, a non-silent `UID STORE`,
-  IDLE): a `.SILENT` STORE leaves it, so an external change it did not
-  overwrite still reaches the idler. Commands other than IDLE announce
-  nothing unsolicited; their sequence numbers come from the live
-  mailbox. See `src/imap.rs::cmd_idle`.
-
-  The session model never assigns the `\Recent` flag, so the count
-  is always zero on SELECT, EXAMINE, STATUS and IDLE. RFC 3501 7.3.2
-  counts flagged messages. RFC 9051 deprecates the flag and response.
+- `IDLE` (RFC 2177) - advertised in CAPABILITY and implemented. A
+  transition on the selected mailbox owner's account wakes an idling
+  connection. See [Selected mailbox updates](#selected-mailbox-updates).
 
 The default list omits these extensions (see [Fixture controls](#fixture-controls)).
 
@@ -250,9 +230,71 @@ The default list omits these extensions (see [Fixture controls](#fixture-control
   path. Resolution and every reported value come from one fixture
   read.
 
+## Selected mailbox updates
+
+After `SELECT` or `EXAMINE`, use `NOOP` to poll for changes. Other
+commands that keep the mailbox open also report pending changes,
+including `UID FETCH`, `UID STORE` and `UID MOVE`. The server waits for
+a complete command, including any literals. During `IDLE` it checks
+after `+ idling`, on each wake and once more at `DONE`. All of these
+checks share the same per-connection view.
+
+The server compares the mailbox with the last view it announced.
+Several changes can coalesce into one report, in this order.
+
+1. Removals use `* n EXPUNGE` in descending order of the old sequence
+   numbers, or `* VANISHED <uids>` after `ENABLE QRESYNC`. A message
+   that arrived and disappeared between checks never counts as a
+   live removal.
+2. Arrivals produce `* n EXISTS` with the new total, even when it
+   equals the old total because messages also left. Any membership
+   change produces `* 0 RECENT`. The mock never assigns `\Recent`.
+3. For each surviving message whose modseq advanced, the server
+   sends `* n FETCH (UID u FLAGS (...))` using the resulting sequence
+   numbers. With CONDSTORE enabled this includes `MODSEQ`. As with
+   `CHANGEDSINCE`, an update to another copy of the same email can
+   advance its modseq. Fetch an arrival to get its flags.
+
+For example, if UID 1 leaves a two-message mailbox and another client
+flags UID 2, a polling session can see
+
+```text
+C: a NOOP
+S: * 1 EXPUNGE
+S: * 0 RECENT
+S: * 1 FETCH (UID 2 FLAGS (\Flagged))
+S: a OK NOOP completed
+C: b NOOP
+S: b OK NOOP completed
+```
+
+UID commands take the report and their own message positions from
+one fixture snapshot. The report precedes the command's numbered
+responses. A solicited `VANISHED (EARLIER)` comes before any FETCH
+(RFC 7162 section 3.2.6). It describes history and never changes the
+session count. The same UID can also appear in a live `VANISHED`,
+which decrements the count once.
+
+Unsolicited FETCH rows are independent of the command's UID set and
+attributes. A changed message may also have a solicited row in the
+same response. A STORE reports pending external changes before its
+own results, even for `.SILENT`. The next poll or IDLE skips the
+session's own STORE, COPY, MOVE and EXPUNGE effects. An APPEND to
+the selected mailbox announces the new total before the tagged OK.
+
+A `UID SEARCH` with a bare sequence set anywhere in its criteria
+defers removals until the next command that permits them (RFC 7162
+section 3.2.10.2). Removed slots keep their announced positions but
+cannot match. Arrivals and flag updates use that same numbering.
+A `UID <set>` criterion alone imposes no such restriction.
+
+`CLOSE`, `LOGOUT` and a replacement `SELECT` or `EXAMINE` discard the
+old message view. A Lua override that supplies just a tagged reply
+to `UID FETCH` leaves changes pending for the next check.
+
 ## Inventory and message FETCH
 
-The mock serves one FETCH row per matched UID; batch size is the
+The mock serves one solicited FETCH row per matched UID. Batch size is the
 client's UID set. The mock also supports
 `INTERNALDATE` for the server timestamp and `BODY.PEEK[]` for the
 whole RFC 822 message without setting `\Seen`. A transcript can combine them as
@@ -562,13 +604,10 @@ protocol's change feed on the same fixture.
   every applied message reports its new `MODSEQ`, even under `.SILENT`
   (which then suppresses only `FLAGS`). Any other
   store modifier replies `BAD`.
-- Every command (FETCH, STORE, SEARCH, COPY, MOVE, EXPUNGE, the
-  SELECT / STATUS counts and the IDLE diff) resolves UIDs and
-  sequence numbers against one live view of the mailbox: UID-history
-  slots holding an email that is live in the selection's owner
-  account and still lists the mailbox, numbered after that filter. A
-  UID and a sequence number therefore name the same message on every
-  command of a connection.
+- A live UID-history slot must hold an email in the selection owner's
+  account that still lists this mailbox. The server numbers these
+  slots in UID order and reports changes to the numbering as described
+  in [Selected mailbox updates](#selected-mailbox-updates).
 - `UID COPY <set> <mailbox>` into a mailbox of the selection's own
   owner adds the target mailbox id to each matched email's
   `mailbox_ids[]`; a target of another owner gets a new message
