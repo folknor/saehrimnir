@@ -3082,12 +3082,22 @@ pub(crate) fn apply_email_patch(
     // UNKNOWN property the parent does not exist, which RFC 8620 §5.3
     // makes `invalidPatch`.
     let mut bad_props: Vec<&str> = Vec::new();
+    let mut keyword_paths = HashSet::new();
     for e in &entries {
         let head = e.path[0].as_str();
         let mutable = matches!(head, "keywords" | "mailboxIds");
         if e.path.len() > 2 && mutable {
             return Err(invalid_patch(&format!(
                 "patch path {:?} indexes into a {head} boolean value",
+                e.raw
+            )));
+        }
+        if head == "keywords"
+            && let Some(name) = e.path.get(1)
+            && !keyword_paths.insert(name.to_ascii_lowercase())
+        {
+            return Err(invalid_patch(&format!(
+                "patch path {:?} addresses a keyword already targeted by this patch",
                 e.raw
             )));
         }
@@ -3143,12 +3153,9 @@ pub(crate) fn apply_email_patch(
             ("keywords", Some(name)) => {
                 let name = name.as_str();
                 match patch_set_member(value) {
-                    Some(true) => {
-                        if !email.keywords.iter().any(|k| k == name) {
-                            email.keywords.push(name.to_string());
-                        }
+                    Some(present) => {
+                        crate::fixture::set_system_keyword(&mut email.keywords, name, present);
                     }
-                    Some(false) => email.keywords.retain(|k| k != name),
                     None => {
                         return Err(invalid_property(
                             path,
@@ -4454,6 +4461,39 @@ mod tests {
         let (name, _args, call_id) = &resp.method_responses[0];
         assert_eq!(name, "Mailbox/get");
         assert_eq!(call_id, "c0");
+    }
+
+    #[test]
+    fn keyword_member_patch_matches_ascii_case_variants() {
+        let fixture = fix();
+        let mut email = fixture.emails[0].clone();
+        email.keywords = vec!["$Seen".into(), "Work/Urgent".into()];
+        let created = CreatedIds::default();
+        let scope = SetScope::new("acct", &created);
+        apply_email_patch(
+            &fixture,
+            scope,
+            &mut email,
+            &json!({"keywords/$seen": true, "keywords/work~1urgent": null}),
+        )
+        .unwrap();
+        assert_eq!(email.keywords, ["$Seen"]);
+        let err = apply_email_patch(
+            &fixture,
+            scope,
+            &mut email,
+            &json!({"keywords/$seen": true, "keywords/$SEEN": false}),
+        )
+        .unwrap_err();
+        assert_eq!(err["type"], "invalidPatch");
+        apply_email_patch(
+            &fixture,
+            scope,
+            &mut email,
+            &json!({"keywords/$seen": false}),
+        )
+        .unwrap();
+        assert!(email.keywords.is_empty());
     }
 
     /// RFC 8620 §3.4 ties `sessionState` to the Session object. An email

@@ -689,6 +689,9 @@ The `sender` property writes a Sender header.
 
 - `keywords` (full replace, `String[Boolean]`) and
   `keywords/<flag>` (`true` to add, `null` or `false` to remove).
+  Keyword member paths match existing keywords case-insensitively.
+  Two paths that differ only in the keyword's ASCII case are rejected
+  with `invalidPatch`.
 - `mailboxIds` (full replace, `String[true]`) and
   `mailboxIds/<id>` (`true` to add, `null` or `false` to remove).
 - Anything else is refused per item, with the RFC 8620 §5.3 split
