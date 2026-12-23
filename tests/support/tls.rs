@@ -1,7 +1,7 @@
 //! Test client trusting only the certificate published by this server.
 use straumr_tls::{
     TlsStream,
-    tls::{Config, Connection, RootCertStore},
+    tls::{ClientConfig, ClientPolicy, Connection, RootCertStore},
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -12,8 +12,7 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
 ) -> TlsStream<S> {
     let mut roots = RootCertStore::new();
     roots.add_pem(pem).unwrap();
-    let config = Config::builder()
-        .os_rng()
+    let config = ClientConfig::builder(ClientPolicy::public())
         .roots(roots)
         .server_name(host)
         .build()

@@ -24,10 +24,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-pub use straumr_tls::tls::Config as TlsAcceptor;
+pub use straumr_tls::tls::ServerConfig as TlsAcceptor;
 use straumr_tls::{
     TlsStream,
-    tls::{Connection, SigningKey},
+    tls::{self, Connection, ServerPolicy, SigningKey},
     x509::{Certificate, Time, Validity},
 };
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -73,9 +73,9 @@ pub fn make_identity_with(extra_sans: &[String]) -> Result<Identity, String> {
     );
     let (cert, key) = Certificate::loopback_server(&validity, &names)
         .map_err(|e| format!("loopback certificate: {e:?}"))?;
-    let config = TlsAcceptor::builder()
-        .os_rng()
-        .identity(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key))
+    let identity = tls::Identity::new(vec![cert.to_der().to_vec()], SigningKey::Ecdsa(key))
+        .map_err(|e| format!("TLS identity: {e:?}"))?;
+    let config = TlsAcceptor::builder(ServerPolicy::public(), identity)
         .build()
         .map_err(|e| format!("TLS configuration: {e:?}"))?;
     Ok(Identity {
@@ -96,7 +96,7 @@ pub async fn accept(
     acceptor: &TlsAcceptor,
     stream: Box<dyn Stream>,
 ) -> std::io::Result<Box<dyn Stream>> {
-    let conn = Connection::server(acceptor).map_err(std::io::Error::other)?;
+    let conn = Connection::server(acceptor);
     let tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, TlsStream::new_async(stream, conn))
         .await
         .map_err(|_| {

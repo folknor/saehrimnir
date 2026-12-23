@@ -35,11 +35,9 @@ path = "src/main.rs"
 [dependencies]
 tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "signal", "fs", "io-util", "net", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["compat"] }
-# Pin one revision for git consumers. Published manifests use the
-# registry versions, so publish the matching straumr crates first.
-straumr-server = { version = "0.1.0", git = "https://github.com/folknor/straumr.git", rev = "e1bf72efd75b191bb63c0ff327bc7ef267562e49", default-features = false, features = ["web", "tokio"] }
-straumr-tls = { version = "0.1.0", git = "https://github.com/folknor/straumr.git", rev = "e1bf72efd75b191bb63c0ff327bc7ef267562e49", default-features = false, features = ["tokio"] }
-straumr-ws = { version = "0.1.0", git = "https://github.com/folknor/straumr.git", rev = "e1bf72efd75b191bb63c0ff327bc7ef267562e49", default-features = false, features = ["tokio"] }
+straumr-server = { version = "0.0.1", default-features = false, features = ["web", "tokio"] }
+straumr-tls = { version = "0.0.1", default-features = false, features = ["tokio"] }
+straumr-ws = { version = "0.0.1", default-features = false, features = ["tokio"] }
 http = "1"
 matchit = "0.9.2"
 bytes = "1"

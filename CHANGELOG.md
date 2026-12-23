@@ -40,7 +40,8 @@ quirk, so a fixture or script that depended on it may need a switch.
   and collect the response with `response.into_body().bytes().await`.
   The HTTP Date header is fixed at the Unix epoch.
 - Requests with a `Content-Encoding` header get 415, and TLS 1.2 clients
-  must support extended master secret.
+  must support extended master secret. TLS clients must offer
+  X25519MLKEM768, P-384 or X25519 key exchange; P-256 alone is refused.
 - A bearer token must be separated from its scheme by spaces, not a tab.
   With enforcement on, a token bound to an undeclared account gets 401.
 

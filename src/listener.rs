@@ -84,7 +84,10 @@ async fn serve(
                     result = crate::tls::accept(&config, stream) => result?,
                 };
             }
-            if let Some(up) = runtime::serve_connection(stream, &app, config, info).await? {
+            let events = straumr_server::EventSink::default();
+            if let Some(up) =
+                runtime::serve_connection(stream, &app, config, info, events).await?
+            {
                 tokio::select! {
                     () = crate::shutdown::requested(&mut stop) => {},
                     result = crate::routes::jmap_ws_loop(up) => result?,

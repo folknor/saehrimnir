@@ -1,5 +1,9 @@
 project = "saehrimnir"
 
+[[check]]
+name = "default"
+harness = "nextest"
+
 [test]
 debug = true
 

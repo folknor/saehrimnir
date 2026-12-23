@@ -124,6 +124,8 @@ Trust the published PEM in your test client for this run. Names include
 for additional names when overriding DNS. TLS handshakes have a ten-second
 deadline, including after STARTTLS. The listeners support TLS 1.3 and
 TLS 1.2 with extended master secret, without ALPN or client certificates.
+Key exchange uses X25519MLKEM768, P-384 or X25519. A client that offers
+only P-256 is refused.
 
 ## Outputs and shutdown
 

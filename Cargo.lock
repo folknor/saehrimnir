@@ -1279,13 +1279,15 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "straumr-diagnostics"
-version = "0.1.0"
-source = "git+https://github.com/folknor/straumr.git?rev=e1bf72efd75b191bb63c0ff327bc7ef267562e49#e1bf72efd75b191bb63c0ff327bc7ef267562e49"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9e5303e152acf35e1d7b704960010e0f11471423be9347c0e755fedbcf9bccf8"
 
 [[package]]
 name = "straumr-http"
-version = "0.1.0"
-source = "git+https://github.com/folknor/straumr.git?rev=e1bf72efd75b191bb63c0ff327bc7ef267562e49#e1bf72efd75b191bb63c0ff327bc7ef267562e49"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b22924c9ca25bf4216bb022cc26412304511a5486eccb36f7ad1ac4bd266e8fa"
 dependencies = [
  "async-channel",
  "async-compression",
@@ -1316,8 +1318,9 @@ dependencies = [
 
 [[package]]
 name = "straumr-http-core"
-version = "0.1.0"
-source = "git+https://github.com/folknor/straumr.git?rev=e1bf72efd75b191bb63c0ff327bc7ef267562e49#e1bf72efd75b191bb63c0ff327bc7ef267562e49"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1d7fa845c9be741dd012db6c52a1166ced77d147186c1817d171febb94cf7e5b"
 dependencies = [
  "http",
  "straumr-diagnostics",
@@ -1325,8 +1328,9 @@ dependencies = [
 
 [[package]]
 name = "straumr-server"
-version = "0.1.0"
-source = "git+https://github.com/folknor/straumr.git?rev=e1bf72efd75b191bb63c0ff327bc7ef267562e49#e1bf72efd75b191bb63c0ff327bc7ef267562e49"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "216e8f874c291dc9ff9fa5a49018ec7a0a667215ac9ce0843160dbbf5af2ac34"
 dependencies = [
  "async-channel",
  "base64",
@@ -1343,18 +1347,23 @@ dependencies = [
 
 [[package]]
 name = "straumr-time"
-version = "0.1.0"
-source = "git+https://github.com/folknor/straumr.git?rev=e1bf72efd75b191bb63c0ff327bc7ef267562e49#e1bf72efd75b191bb63c0ff327bc7ef267562e49"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "493cf4f058d8a23ed825cf4b676e001e957812ba0ad293f1b5e29340d26e6b9d"
 dependencies = [
+ "rustix",
  "tokio",
 ]
 
 [[package]]
 name = "straumr-tls"
-version = "0.1.0"
-source = "git+https://github.com/folknor/straumr.git?rev=e1bf72efd75b191bb63c0ff327bc7ef267562e49#e1bf72efd75b191bb63c0ff327bc7ef267562e49"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "50671a0f9d94a375592cbc5c1668437edadbda717ebb2adc47494fd664fe0944"
 dependencies = [
  "futures-io",
+ "icu_normalizer",
+ "icu_properties",
  "idna",
  "straumr-diagnostics",
  "straumr-time",
@@ -1363,8 +1372,9 @@ dependencies = [
 
 [[package]]
 name = "straumr-ws"
-version = "0.1.0"
-source = "git+https://github.com/folknor/straumr.git?rev=e1bf72efd75b191bb63c0ff327bc7ef267562e49#e1bf72efd75b191bb63c0ff327bc7ef267562e49"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "64a8f0abfd357041a647a47f744b0b43f5f5e24bf8681f91368d9ec6aac775c2"
 dependencies = [
  "futures-core",
  "futures-sink",
@@ -1374,6 +1384,7 @@ dependencies = [
  "straumr-http-core",
  "straumr-time",
  "straumr-tls",
+ "sync_wrapper",
  "tokio",
 ]
 
@@ -1416,18 +1427,18 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
 dependencies = [
  "thiserror-impl",
 ]
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
 dependencies = [
  "proc-macro2",
  "quote",
