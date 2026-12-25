@@ -77,10 +77,12 @@ base64 = "0.23.1"
 reqwest = { version = "0.13.3", default-features = false, features = ["blocking", "json"] }
 libc = "0.2"
 
+# Tuned for build time, not runtime speed: this is a test server that gets
+# rebuilt and installed often, including on old, small machines. Fat LTO
+# with one codegen unit made this crate compile almost serially, twice.
 [profile.release]
-opt-level = 3
-lto = "fat"
-codegen-units = 1
+opt-level = 1
+incremental = true
 
 [lints.clippy]
 # Style: modern idiomatic Rust
